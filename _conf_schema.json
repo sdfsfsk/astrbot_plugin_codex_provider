@@ -1,4 +1,10 @@
 {
+  "client_version": {
+    "description": "Codex 客户端版本",
+    "type": "string",
+    "hint": "默认 auto，每次点击「获取模型列表」时读取官方 Codex CLI 最新稳定版。可填写 x.y.z 格式（如 0.170.0）固定请求版本，恢复 auto 后继续自动更新。",
+    "default": "auto"
+  },
   "reasoning_effort": {
     "description": "Codex 推理深度",
     "type": "string",

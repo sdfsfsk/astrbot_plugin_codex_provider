@@ -10,7 +10,7 @@
 
 - **安全 OAuth 登录**：管理员私聊执行 `/codex_login`，凭据写入 AstrBot 插件数据目录并自动续期；也兼容手动 Access Token
 - **代理支持**：默认 `http://127.0.0.1:10808`（v2rayN 混合端口），可改为 Clash（`7890`）等任意 HTTP/SOCKS 代理，留空则直连；模型请求与订阅查询均走代理
-- **模型适配**：内置 Codex 备用模型目录（包含 `gpt-6.1-sol` / `gpt-6-astra` / `gpt-6-sol` / `gpt-6-luna` 及旧模型 ID）+ 在线拉取官方模型（`GET /codex/models`）；WebUI「获取模型列表」会合并服务端向当前账号与客户端版本开放的模型，实际调用仍需账号具备权限
+- **实时模型发现**。WebUI 每次点击「获取模型列表」时，插件会读取官方 Codex CLI 最新稳定版本，再用当前登录账号请求 Codex 的模型目录。也可以在插件配置里固定客户端版本。
 - **订阅查询**：`/codex_usage` 命令查询订阅额度（5 小时窗口 / 周窗口 / 附加限额 / 令牌有效期）
 - **图片生成与编辑**：`/codex_image` 指令 + LLM 工具 `codex_generate_image`，默认自动获取官方目录中的最新图片模型（支持 GPT Image 2.5），也可在插件配置或指令中固定模型；当前消息或引用消息带图时自动走编辑端点，支持最多 5 张有效参考图
 - **联网搜索**：LLM 工具 `codex_web_search` 调用 Codex 自带搜索（`alpha/search`），支持实时/索引/缓存三种模式；插件配置可一键强制禁用 AstrBot 自带联网
@@ -71,7 +71,7 @@
 | `key` | 空 | 推荐留空并使用 `/codex_login`，成功后会自动填入短期 Access Token；也可手动填写 `eyJ` 开头的令牌，手工多账号 Key 不会被 OAuth 登录覆盖 |
 | `api_base` | `https://chatgpt.com/backend-api/codex` | OAuth 安全边界，固定为该官方 HTTPS 地址；需要代理时请配置 `proxy` |
 | `proxy` | `http://127.0.0.1:10808` | 代理地址。v2rayN 混合端口默认 `10808`（旧版 HTTP 端口为 `10809`），Clash 默认 `7890`，支持 `http://` / `socks5://`，留空直连 |
-| `model` | `gpt-5.6-sol` | 默认模型，可在 WebUI 获取模型列表后切换；新模型 ID 包括 `gpt-6.1-sol`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna` |
+| `model` | `gpt-5.6-sol` | 对话模型。可在 WebUI 获取当前账号的模型列表后选择 |
 | `timeout` | `120` | 请求超时（秒） |
 | `custom_extra_body` | `{}` | 自定义请求体扩展参数，必须受所选模型和 Codex 后端支持，一般无需修改 |
 
@@ -81,6 +81,7 @@
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
+| `client_version` | `auto` | Codex 客户端版本。自动模式在获取模型列表时查询官方 npm 包的最新稳定版。填写 `0.170.0` 等 `x.y.z` 版本号可手动固定，填回 `auto` 恢复自动模式 |
 | `reasoning_effort` | `medium` | Codex 推理深度（下拉框选择），也可用 `/codex_reasoning` 指令调整 |
 | `fast_mode` | 关 | 1.5 倍速模式（priority 服务层级），也可用 `/codex_fast` 指令开关 |
 | `enable_search_tool` | 开 | 注册 `codex_web_search` LLM 联网搜索工具 |
@@ -221,7 +222,7 @@ Codex 订阅用量
   - 请求体补全 `instructions`、角色规范化（`system` → `developer`）、消息体类型化（`input_text` / `output_text`）；
   - Codex 后端的终止事件可能是 `response.completed` 或 `response.done`，插件从 `response.output_item.done` 收集完整输出项并重建最终响应；
 - 推理深度 / 倍速模式为插件级配置，每次请求时注入 `reasoning.effort` 与 `service_tier`；
-- 模型发现走 `GET {api_base}/models`，携带 `client_version` 查询参数，并与 User-Agent 共用 `CODEX_CLIENT_VERSION`；返回结果与内置备用目录合并，目录内容受账号和客户端版本影响；
+- 模型发现走 `GET {api_base}/models`。查询参数 `client_version` 和 User-Agent 使用同一个版本号。自动模式下若 npm 暂不可用，插件会沿用上次获取的版本或初始兼容版本，继续请求 Codex 在线目录。列表按服务端顺序显示可选模型。
 - 订阅查询走 `GET https://chatgpt.com/backend-api/wham/usage`，与模型请求共用令牌和代理；
 - 图片生成走 `{api_base}/images/generations`（纯生成）与 `{api_base}/images/edits`（带参考图），模型由插件配置 `image_model` 决定；`auto` 从公开官方模型目录解析图片模型，手动模型直接透传；
 - 联网搜索走 `{api_base}/alpha/search`，即 Codex 客户端内置的独立搜索协议。
@@ -232,9 +233,9 @@ Codex 订阅用量
 |------|------|
 | 图片模型没有自动更新 | 发送 `/codex_image_model` 确认设置为 `auto`，再用 `/codex_image_model refresh` 立即刷新；若显示备用目录或旧缓存，检查目录获取失败提示和代理 |
 | 图片模型出现在候选列表但无法生成 | 公开目录不代表账号授权；查看图片接口返回的错误，确认模型 ID、订阅权限和质量设置；可手动选择已验证可用的模型 |
-| 获取模型列表时没有 GPT-6.1 Sol / GPT-6 Sol / GPT-6 Luna | 升级至 v1.6.2 或更新版本，重载插件后重新获取列表；正确模型 ID 是 `gpt-6.1-sol` / `gpt-6-sol` / `gpt-6-luna`。旧版 `client_version=0.153.4` 可能收到 HTTP 200 但缺少这些模型的响应 |
+| 获取模型列表时缺少新模型 | 确认「Codex 客户端版本」为 `auto` 或填了支持该模型的版本号，保存后重新获取列表。可选模型也受登录账号和工作区开放范围影响 |
 | 回复时报 `unexpected keyword argument 'conversation_id'` | AstrBot 4.29 的会话参数与旧插件不兼容；升级至 v1.6.3 或更新版本并重载插件，无需更换模型或重新登录 |
-| 在线模型获取失败，只显示备用目录 | 查看日志中的 `[Codex] Model discovery` 警告，按 HTTP 状态码或网络异常检查登录状态、代理和服务可用性；备用目录中的模型仍需账号具备调用权限 |
+| 在线模型获取失败 | WebUI 会显示 HTTP 状态码或错误类型。检查 Codex 登录状态与代理后重试 |
 | 测试连接失败（连接错误/超时） | 检查代理端口是否真实监听：`netstat -ano \| findstr 1080`。v2rayN 7.x 混合端口是 `10808`，旧版 HTTP 端口是 `10809`，Clash 是 `7890`；填错端口会全部请求失败 |
 | 测试连接失败（「Key 不是有效的访问令牌」） | Key 栏误填了 `account_id` 等字段，请粘贴 `eyJ` 开头的 `access_token` 本体 |
 | 401/403 | 检查令牌状态和账号权限；使用内置登录时，由管理员私聊发送 `/codex_login` 重新授权。仅手动管理 CLI 令牌的用户需要重新 `codex login` 并更新 Key |

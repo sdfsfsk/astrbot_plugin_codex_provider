@@ -53,11 +53,17 @@ CODEX_DEFAULT_MODEL = "gpt-5.6-sol"
 CODEX_DEFAULT_INSTRUCTIONS = "You are a helpful assistant."
 CODEX_JWT_CLAIM_PATH = "https://api.openai.com/auth"
 # The models endpoint gates its catalog on the advertised CLI version.
-CODEX_CLIENT_VERSION = "0.162.0"
+CODEX_FALLBACK_CLIENT_VERSION = "0.170.0"
+CODEX_RELEASE_TAGS_URL = (
+    "https://registry.npmjs.org/-/package/@openai%2fcodex/dist-tags"
+)
+CODEX_USER_AGENT = "codex_cli_rs/{version} (Windows 10.0.22631; x86_64)"
+_CODEX_VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+_latest_codex_client_version = CODEX_FALLBACK_CLIENT_VERSION
 CODEX_STATIC_HEADERS = {
     "OpenAI-Beta": "responses=experimental",
     "originator": "codex_cli_rs",
-    "User-Agent": f"codex_cli_rs/{CODEX_CLIENT_VERSION} (Windows 10.0.22631; x86_64)",
+    "User-Agent": CODEX_USER_AGENT.format(version=CODEX_FALLBACK_CLIENT_VERSION),
 }
 CODEX_DEFAULT_PROXY = "http://127.0.0.1:10808"
 CODEX_IMAGE_MAX_REFERENCES = 5
@@ -78,6 +84,40 @@ _JWT_PATTERN = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\
 
 class CodexUsageLimitError(RuntimeError):
     """Raised when retrying cannot recover an exhausted subscription quota."""
+
+
+async def _refresh_codex_client_version(client: httpx.AsyncClient) -> str:
+    """Look up the official stable CLI release and remember it for outages.
+
+    Args:
+        client: HTTP client configured with the provider proxy and no credentials.
+
+    Returns:
+        The release version, or the last known version if the lookup fails.
+    """
+    global _latest_codex_client_version
+    try:
+        response = await client.get(
+            CODEX_RELEASE_TAGS_URL,
+            headers={"accept": "application/json"},
+            timeout=5,
+        )
+        response.raise_for_status()
+        tags = response.json()
+        version = tags.get("latest") if isinstance(tags, dict) else None
+        if not isinstance(version, str) or not _CODEX_VERSION_PATTERN.fullmatch(
+            version
+        ):
+            raise ValueError("Invalid Codex CLI release version")
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning(
+            "[Codex] CLI release lookup failed (%s). Using version %s.",
+            type(exc).__name__,
+            _latest_codex_client_version,
+        )
+    else:
+        _latest_codex_client_version = version
+    return _latest_codex_client_version
 
 
 def _validated_codex_api_base(value: str | None) -> str:
@@ -139,22 +179,6 @@ def _is_terminal_quota_error(error: object) -> bool:
     return _TERMINAL_QUOTA_PATTERN.search(" ".join(parts)) is not None
 
 
-# Static fallback mirrored from the current Codex catalog; account-specific
-# additions are merged from the authenticated models endpoint when available.
-CODEX_MODEL_CATALOG = [
-    "gpt-5.3-codex-spark",
-    "gpt-5.4",
-    "gpt-5.4-mini",
-    "gpt-5.5",
-    "gpt-5.6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-6-astra",
-    "gpt-6.1-sol",
-    "gpt-6-sol",
-    "gpt-6-luna",
-]
-
 CODEX_PROVIDER_DESC = (
     "OpenAI Codex（ChatGPT 订阅）提供商适配器。推荐将 Key 留空，"
     "由管理员私聊发送 /codex_login 完成 OAuth 登录并自动续期；"
@@ -171,6 +195,7 @@ CODEX_IMAGE_QUALITIES = ["auto", "high", "medium", "low"]
 # config), so they can be changed from the plugin settings page or chat
 # commands and apply to every Codex provider instance immediately.
 _PLUGIN_SETTINGS: dict = {
+    "client_version": "auto",
     "reasoning_effort": "medium",
     "fast_mode": False,
     "search_mode": "live",
@@ -184,11 +209,24 @@ def update_codex_settings(settings: dict) -> None:
     """Update runtime Codex request settings from the plugin config.
 
     Args:
-        settings: Plugin config possibly carrying ``reasoning_effort``,
-            ``fast_mode``, ``search_mode``, ``search_context_size`` and
-            ``image_model`` and ``image_quality``. Invalid image model IDs
-            raise ValueError; other missing/invalid keys keep current values.
+        settings: Plugin config with client version, reasoning, search and image settings.
+
+    Raises:
+        ValueError: If an image model ID is invalid.
     """
+    if "client_version" in settings:
+        value = settings["client_version"]
+        version = value.strip().lower() if isinstance(value, str) else ""
+        if (
+            version
+            and version != "auto"
+            and not _CODEX_VERSION_PATTERN.fullmatch(version)
+        ):
+            logger.warning(
+                "[Codex] Invalid client_version setting. Expected auto or x.y.z. Using auto."
+            )
+            version = "auto"
+        _PLUGIN_SETTINGS["client_version"] = version or "auto"
     effort = settings.get("reasoning_effort")
     if effort in CODEX_REASONING_EFFORTS:
         _PLUGIN_SETTINGS["reasoning_effort"] = effort
@@ -604,7 +642,12 @@ class ProviderCodex(ProviderOpenAIResponses):
             Fresh headers for the active account and current request.
         """
         account_id = extract_codex_account_id(self._active_token())
-        headers = {"chatgpt-account-id": account_id} if account_id else {}
+        version = _PLUGIN_SETTINGS["client_version"]
+        if version == "auto":
+            version = _latest_codex_client_version
+        headers = {"User-Agent": CODEX_USER_AGENT.format(version=version)}
+        if account_id:
+            headers["chatgpt-account-id"] = account_id
         if conversation_id:
             headers["x-astrbot-conversation-id"] = str(conversation_id)
         if prompt_cache_key:
@@ -613,18 +656,17 @@ class ProviderCodex(ProviderOpenAIResponses):
         return headers
 
     async def _fetch_remote_models(self, token: str) -> list[str]:
-        """Fetch server-advertised model slugs from the Codex backend.
-
-        The ``/codex/models`` endpoint (``client_version`` query required)
-        lets OpenAI roll out account-specific model additions on top of the
-        built-in catalog. HTTP failures yield an empty list; transport and
-        payload errors are handled by ``get_models``.
+        """Fetch the current Codex model picker for a signed-in account.
 
         Args:
             token: The current Codex access token.
 
         Returns:
-            Extra model slugs advertised by the backend.
+            Selectable model slugs in server order.
+
+        Raises:
+            httpx.HTTPError: If the model catalog request fails.
+            ValueError: If the catalog does not contain a models array.
         """
         api_base = _validated_codex_api_base(self.provider_config.get("api_base"))
         proxy = self.provider_config.get("proxy") or None
@@ -632,69 +674,64 @@ class ProviderCodex(ProviderOpenAIResponses):
             "authorization": f"Bearer {token}",
             "originator": "codex_cli_rs",
             "accept": "application/json",
-            "User-Agent": CODEX_STATIC_HEADERS["User-Agent"],
         }
         account_id = extract_codex_account_id(token)
         if account_id:
             headers["chatgpt-account-id"] = account_id
-        async with httpx.AsyncClient(proxy=proxy, timeout=15) as client:
+        async with httpx.AsyncClient(
+            proxy=proxy, timeout=15, follow_redirects=False
+        ) as client:
+            version = _PLUGIN_SETTINGS["client_version"]
+            if version == "auto":
+                version = await _refresh_codex_client_version(client)
+            headers["User-Agent"] = CODEX_USER_AGENT.format(version=version)
             resp = await client.get(
                 f"{api_base}/models",
-                params={"client_version": CODEX_CLIENT_VERSION},
+                params={"client_version": version},
                 headers=headers,
             )
-        if resp.status_code != 200:
-            logger.warning(
-                "[Codex] Model discovery returned HTTP %s; using the built-in catalog.",
-                resp.status_code,
-            )
-            return []
-        try:
-            payload = resp.json()
-        except ValueError as e:
-            raise RuntimeError("Codex 在线模型目录返回了无效 JSON。") from e
-        if not isinstance(payload, dict):
-            raise RuntimeError("Codex 在线模型目录响应格式异常。")
-        raw_models = payload.get("models") or []
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_models = payload.get("models") if isinstance(payload, dict) else None
         if not isinstance(raw_models, list):
-            raise RuntimeError("Codex 在线模型目录缺少模型数组。")
+            raise ValueError("Codex catalog is missing the models array")
         slugs: list[str] = []
         for model in raw_models:
             if isinstance(model, dict):
+                if model.get("visibility", "list") != "list":
+                    continue
                 slug = model.get("slug") or model.get("id")
             else:
-                slug = str(model)
-            if slug:
-                slugs.append(str(slug))
-        return slugs
+                slug = model
+            if isinstance(slug, str) and slug.strip():
+                slugs.append(slug.strip())
+        return list(dict.fromkeys(slugs))
 
     async def get_models(self) -> list[str]:
-        """Return the static catalog merged with server-advertised models.
-
-        New models appear once the endpoint advertises them to the current
-        account and client version. The static catalog keeps model selection
-        available when discovery fails; listing a model does not grant access.
+        """Refresh the account's live model catalog for the WebUI.
 
         Returns:
-            The merged, deduplicated model id list.
+            The model IDs advertised for the account and client version.
+
+        Raises:
+            ValueError: If login or model discovery fails.
         """
-        models = list(CODEX_MODEL_CATALOG)
         await self._maybe_refresh_token()
         token = self._active_token()
         if not token:
-            return models
+            raise ValueError("请先登录 Codex，再获取模型列表。")
         try:
-            remote_slugs = await self._fetch_remote_models(token)
-        except (httpx.HTTPError, RuntimeError, ValueError, OSError) as e:
-            logger.warning(
-                "[Codex] Model discovery failed; using the built-in catalog: %s",
-                _safe_provider_detail(e),
+            return await self._fetch_remote_models(token)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError) as exc:
+            detail = (
+                f"HTTP {exc.response.status_code}"
+                if isinstance(exc, httpx.HTTPStatusError)
+                else type(exc).__name__
             )
-            return models
-        for slug in remote_slugs:
-            if slug not in models:
-                models.append(slug)
-        return models
+            logger.warning("[Codex] Model discovery failed (%s).", detail)
+            raise ValueError(
+                f"获取 Codex 在线模型目录失败（{detail}），请检查登录状态和代理。"
+            ) from None
 
     def _convert_chat_messages_to_response_input(
         self,

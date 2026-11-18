@@ -37,6 +37,36 @@ class FakeResponse:
             raise RuntimeError(f"HTTP {self.status_code}")
 
 
+@pytest.fixture
+def model_transport(monkeypatch):
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        codex_source,
+        "_PLUGIN_SETTINGS",
+        {**codex_source.get_codex_settings(), "client_version": "auto"},
+    )
+    monkeypatch.setattr(
+        codex_source,
+        "_latest_codex_client_version",
+        codex_source.CODEX_FALLBACK_CLIENT_VERSION,
+    )
+
+    def install(handler):
+        captured = {}
+
+        def make_client(**kwargs):
+            captured.update(kwargs)
+            return async_client(
+                transport=httpx.MockTransport(handler),
+                follow_redirects=kwargs.get("follow_redirects", False),
+            )
+
+        monkeypatch.setattr(codex_source.httpx, "AsyncClient", make_client)
+        return captured
+
+    return install
+
+
 @pytest.mark.asyncio
 async def test_usage_refreshes_before_request(monkeypatch) -> None:
     token = _access_token()
@@ -112,66 +142,127 @@ async def test_search_rejects_malformed_success_envelope(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_model_discovery_refreshes_before_fetch() -> None:
+@pytest.mark.parametrize("remote_models", [[], ["future-model"]])
+async def test_model_discovery_refreshes_before_fetch(remote_models) -> None:
     provider = SimpleNamespace(
         _maybe_refresh_token=AsyncMock(),
         _active_token=lambda: "token",
-        _fetch_remote_models=AsyncMock(return_value=["future-model"]),
+        _fetch_remote_models=AsyncMock(return_value=remote_models),
     )
 
     models = await codex_source.ProviderCodex.get_models(provider)
 
     provider._maybe_refresh_token.assert_awaited_once()
     provider._fetch_remote_models.assert_awaited_once_with("token")
-    assert "future-model" in models
+    assert models == remote_models
 
 
 @pytest.mark.asyncio
-async def test_model_discovery_requests_current_catalog(monkeypatch) -> None:
+async def test_model_discovery_refreshes_official_version_and_catalog(
+    model_transport,
+) -> None:
     token = _access_token()
-    captured = {}
+    requests = []
+    releases = iter(("0.162.0", "0.170.0"))
 
     def handle(request):
-        captured["request"] = request
+        requests.append(request)
+        if request.url.host == "registry.npmjs.org":
+            assert str(request.url) == codex_source.CODEX_RELEASE_TAGS_URL
+            assert "authorization" not in request.headers
+            assert "chatgpt-account-id" not in request.headers
+            return httpx.Response(200, json={"latest": next(releases)})
+
         # Old clients can get HTTP 200 while newer models are silently omitted.
-        version = tuple(map(int, request.url.params["client_version"].split(".")))
-        models = [{"slug": "gpt-6-astra"}]
-        if version >= (0, 162, 0):
-            models += [
-                {"slug": "gpt-6.1-sol"},
-                {"slug": "gpt-6-sol"},
-                {"slug": "gpt-6-luna"},
-                {"id": "future-model"},
-            ]
+        models = [
+            {"slug": "gpt-6.1-sol", "visibility": "list"},
+            {"slug": "hidden-model", "visibility": "hide"},
+            {"id": "legacy-id"},
+            {"slug": "gpt-6.1-sol"},
+            None,
+        ]
+        if request.url.params["client_version"] == "0.170.0":
+            models.insert(0, {"slug": "gpt-6.2-sol", "visibility": "list"})
         return httpx.Response(200, json={"models": models})
 
-    async_client = httpx.AsyncClient
-
-    def make_client(**kwargs):
-        captured["client"] = kwargs
-        return async_client(transport=httpx.MockTransport(handle))
-
-    monkeypatch.setattr(codex_source.httpx, "AsyncClient", make_client)
+    client_options = model_transport(handle)
     provider = SimpleNamespace(
         provider_config={"proxy": "http://127.0.0.1:10808"},
     )
 
-    models = await codex_source.ProviderCodex._fetch_remote_models(provider, token)
+    first = await codex_source.ProviderCodex._fetch_remote_models(provider, token)
+    second = await codex_source.ProviderCodex._fetch_remote_models(provider, token)
 
-    assert models == [
-        "gpt-6-astra",
-        "gpt-6.1-sol",
-        "gpt-6-sol",
-        "gpt-6-luna",
-        "future-model",
+    assert first == ["gpt-6.1-sol", "legacy-id"]
+    assert second == ["gpt-6.2-sol", "gpt-6.1-sol", "legacy-id"]
+    assert len(requests) == 4
+    for request, version in zip(requests[1::2], ("0.162.0", "0.170.0"), strict=True):
+        assert (
+            str(request.url).split("?")[0]
+            == codex_source.CODEX_DEFAULT_API_BASE + "/models"
+        )
+        assert request.url.params["client_version"] == version
+        assert request.headers["user-agent"].startswith(f"codex_cli_rs/{version} ")
+        assert request.headers["authorization"] == f"Bearer {token}"
+        assert request.headers["chatgpt-account-id"] == "account"
+    assert client_options["proxy"] == "http://127.0.0.1:10808"
+    assert client_options["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_model_discovery_uses_last_version_when_release_lookup_fails(
+    model_transport,
+) -> None:
+    releases = iter(
+        (httpx.Response(200, json={"latest": "1.2.3"}), httpx.Response(503))
+    )
+    models = iter(("model-one", "model-two"))
+
+    def handle(request):
+        if request.url.host == "registry.npmjs.org":
+            return next(releases)
+        assert request.url.params["client_version"] == "1.2.3"
+        return httpx.Response(200, json={"models": [{"slug": next(models)}]})
+
+    model_transport(handle)
+    provider = SimpleNamespace(provider_config={})
+
+    assert await codex_source.ProviderCodex._fetch_remote_models(provider, "token") == [
+        "model-one"
     ]
-    request = captured["request"]
-    assert str(request.url).startswith(codex_source.CODEX_DEFAULT_API_BASE + "/models?")
-    version = request.url.params["client_version"]
-    assert request.headers["user-agent"].startswith(f"codex_cli_rs/{version} ")
-    assert request.headers["authorization"] == f"Bearer {token}"
-    assert request.headers["chatgpt-account-id"] == "account"
-    assert captured["client"]["proxy"] == "http://127.0.0.1:10808"
+    assert await codex_source.ProviderCodex._fetch_remote_models(provider, "token") == [
+        "model-two"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_model_discovery_uses_configured_version_without_release_lookup(
+    model_transport,
+) -> None:
+    def handle(request):
+        assert request.url.host == "chatgpt.com"
+        assert request.url.params["client_version"] == "1.2.3"
+        assert request.headers["user-agent"].startswith("codex_cli_rs/1.2.3 ")
+        return httpx.Response(200, json={"models": [{"slug": "pinned-version-model"}]})
+
+    model_transport(handle)
+    codex_source.update_codex_settings({"client_version": " 1.2.3 "})
+    provider = SimpleNamespace(provider_config={}, _active_token=_access_token)
+
+    models = await codex_source.ProviderCodex._fetch_remote_models(
+        provider, _access_token()
+    )
+
+    assert models == ["pinned-version-model"]
+    headers = codex_source.ProviderCodex._codex_request_headers(provider)
+    assert headers["User-Agent"].startswith("codex_cli_rs/1.2.3 ")
+    codex_source.update_codex_settings({"client_version": "AUTO"})
+    assert codex_source.get_codex_settings()["client_version"] == "auto"
+
+
+def test_invalid_model_client_version_uses_auto(model_transport) -> None:
+    codex_source.update_codex_settings({"client_version": "1.2.3\r\nExtra-Header: x"})
+    assert codex_source.get_codex_settings()["client_version"] == "auto"
 
 
 @pytest.mark.parametrize("user_agent_header", ["User-Agent", "user-agent"])
@@ -206,61 +297,35 @@ def test_saved_client_headers_are_upgraded(monkeypatch, user_agent_header) -> No
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [401, 403, 429, 500])
 async def test_model_discovery_http_failure_is_visible(
-    monkeypatch, status_code
+    model_transport, status_code
 ) -> None:
-    async_client = httpx.AsyncClient
-    transport = httpx.MockTransport(lambda _: httpx.Response(status_code))
-    monkeypatch.setattr(
-        codex_source.httpx,
-        "AsyncClient",
-        lambda **kwargs: async_client(transport=transport),
-    )
-    warning = Mock()
-    monkeypatch.setattr(codex_source.logger, "warning", warning)
-    provider = SimpleNamespace(provider_config={})
+    codex_source.update_codex_settings({"client_version": "1.2.3"})
+    model_transport(lambda _: httpx.Response(status_code))
+    provider = codex_source.ProviderCodex.__new__(codex_source.ProviderCodex)
+    provider.provider_config = {}
+    provider._maybe_refresh_token = AsyncMock()
+    provider._active_token = _access_token
 
-    assert (
-        await codex_source.ProviderCodex._fetch_remote_models(provider, "token") == []
-    )
-    warning.assert_called_once()
-    assert warning.call_args.args[1] == status_code
+    with pytest.raises(ValueError, match=f"HTTP {status_code}"):
+        await provider.get_models()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "remote_models",
-    [[], ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "future-model"]],
-)
-async def test_model_discovery_keeps_gpt6_without_duplicates(remote_models) -> None:
-    provider = SimpleNamespace(
-        _maybe_refresh_token=AsyncMock(),
-        _active_token=lambda: "token",
-        _fetch_remote_models=AsyncMock(return_value=remote_models),
-    )
-
-    models = await codex_source.ProviderCodex.get_models(provider)
-
-    for slug in ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"]:
-        assert models.count(slug) == 1
-    assert all(slug in models for slug in remote_models)
-
-
-@pytest.mark.asyncio
-async def test_model_discovery_without_token_keeps_current_fallback() -> None:
+async def test_model_discovery_without_token_prompts_for_login() -> None:
     provider = SimpleNamespace(
         _maybe_refresh_token=AsyncMock(),
         _active_token=lambda: "",
         _fetch_remote_models=AsyncMock(),
     )
 
-    models = await codex_source.ProviderCodex.get_models(provider)
+    with pytest.raises(ValueError, match="请先登录"):
+        await codex_source.ProviderCodex.get_models(provider)
 
-    assert {"gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"}.issubset(models)
     provider._fetch_remote_models.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_model_discovery_network_failure_preserves_catalog(monkeypatch) -> None:
+async def test_model_discovery_network_failure_keeps_error_safe(monkeypatch) -> None:
     token = _access_token()
     provider = SimpleNamespace(
         _maybe_refresh_token=AsyncMock(),
@@ -272,8 +337,9 @@ async def test_model_discovery_network_failure_preserves_catalog(monkeypatch) ->
     warning = Mock()
     monkeypatch.setattr(codex_source.logger, "warning", warning)
 
-    models = await codex_source.ProviderCodex.get_models(provider)
+    with pytest.raises(ValueError, match="ConnectError") as exc:
+        await codex_source.ProviderCodex.get_models(provider)
 
-    assert {"gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}.issubset(models)
     warning.assert_called_once()
+    assert token not in str(exc.value)
     assert token not in str(warning.call_args)
