@@ -46,6 +46,14 @@ from .codex_auth import (
     token_fingerprint,
     tokens_to_store,
 )
+from .gif_animation import (
+    GIF_DEFAULT_FPS,
+    GIF_DEFAULT_FRAMES,
+    GIF_NATIVE_MAX_FRAMES,
+    sprite_sheet_to_gif,
+    validate_gif_settings,
+    validate_native_gif,
+)
 from .image_models import normalize_image_model, resolve_image_model
 
 CODEX_DEFAULT_API_BASE = "https://chatgpt.com/backend-api/codex"
@@ -72,6 +80,9 @@ CODEX_IMAGE_MAX_TOTAL_INPUT_BYTES = 20 * 1024 * 1024
 CODEX_IMAGE_MAX_OUTPUT_BYTES = 25 * 1024 * 1024
 CODEX_MAX_IMAGE_PROMPT_CHARS = 32_000
 CODEX_MAX_SEARCH_QUERY_CHARS = 8_000
+CODEX_GIF_REQUEST_PATTERN = re.compile(
+    r"(?<![a-z0-9_])gif(?![a-z0-9_])|动图|动态表情|动起来", re.IGNORECASE
+)
 _TOKEN_REFRESH_LOCK = asyncio.Lock()
 _TERMINAL_QUOTA_PATTERN = re.compile(
     r"GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|"
@@ -166,6 +177,34 @@ def _safe_provider_detail(value: object, limit: int = 500) -> str:
     return text[:limit]
 
 
+def _image_error_fields(response: httpx.Response) -> tuple[str, str]:
+    """Read the image backend's bounded error fields without exposing credentials.
+
+    Args:
+        response: Non-success HTTP response from the Codex image endpoint.
+
+    Returns:
+        The sanitized message and code, or empty strings if not available.
+    """
+    if len(response.content) > 64 * 1024:
+        return "", ""
+    try:
+        payload = response.json()
+    except ValueError:
+        return "", ""
+    if not isinstance(payload, dict):
+        return "", ""
+    error = payload.get("error")
+    code = ""
+    if isinstance(error, dict):
+        code = error.get("code") or error.get("type") or ""
+        error = error.get("message")
+    if not isinstance(error, str) or not error:
+        detail = payload.get("detail")
+        error = detail if isinstance(detail, str) else ""
+    return _safe_provider_detail(error), _safe_provider_detail(code)
+
+
 def _is_terminal_quota_error(error: object) -> bool:
     """Return whether an exception or provider event reports exhausted quota."""
     parts = [str(error)]
@@ -202,6 +241,8 @@ _PLUGIN_SETTINGS: dict = {
     "search_context_size": "medium",
     "image_model": "auto",
     "image_quality": "auto",
+    "gif_frames": GIF_DEFAULT_FRAMES,
+    "gif_fps": GIF_DEFAULT_FPS,
 }
 
 
@@ -209,11 +250,15 @@ def update_codex_settings(settings: dict) -> None:
     """Update runtime Codex request settings from the plugin config.
 
     Args:
-        settings: Plugin config with client version, reasoning, search and image settings.
+        settings: Plugin config with client version, reasoning, search, image and GIF settings.
 
     Raises:
-        ValueError: If an image model ID is invalid.
+        ValueError: If an image model ID or GIF setting is invalid.
     """
+    gif_frames, gif_fps = validate_gif_settings(
+        settings.get("gif_frames", _PLUGIN_SETTINGS["gif_frames"]),
+        settings.get("gif_fps", _PLUGIN_SETTINGS["gif_fps"]),
+    )
     if "client_version" in settings:
         value = settings["client_version"]
         version = value.strip().lower() if isinstance(value, str) else ""
@@ -243,6 +288,7 @@ def update_codex_settings(settings: dict) -> None:
     image_quality = settings.get("image_quality")
     if image_quality in CODEX_IMAGE_QUALITIES:
         _PLUGIN_SETTINGS["image_quality"] = image_quality
+    _PLUGIN_SETTINGS.update(gif_frames=gif_frames, gif_fps=gif_fps)
 
 
 def get_codex_settings() -> dict:
@@ -1175,6 +1221,7 @@ class ProviderCodex(ProviderOpenAIResponses):
         reference_images: list[str] | None = None,
         *,
         model: str | None = None,
+        animated: bool = False,
     ) -> bytes:
         """Generate or edit an image with the configured subscription model.
 
@@ -1187,12 +1234,13 @@ class ProviderCodex(ProviderOpenAIResponses):
             reference_images: Optional reference images as data URLs
                 (``data:image/...;base64,...``); at most 5 are used.
             model: Optional model already resolved for the progress notice.
+            animated: Request a GIF, using a PNG storyboard if native output is unavailable.
 
         Returns:
-            The generated PNG bytes.
+            Generated PNG bytes or a multi-frame GIF.
 
         Raises:
-            ValueError: If no token is configured or the prompt is empty.
+            ValueError: If the request settings, prompt, or credentials are invalid.
             PermissionError: If the token is rejected (expired/invalid).
             RuntimeError: For other backend or payload failures.
         """
@@ -1227,7 +1275,13 @@ class ProviderCodex(ProviderOpenAIResponses):
             raise ValueError("参考图片总大小不能超过 20 MiB。")
         settings = get_codex_settings()
         quality = settings["image_quality"]
-        if refs:
+        if refs and animated:
+            prompt = (
+                "Use Image 1 as the source for the animation. Preserve its "
+                "subject identity, visual style, framing, and background while "
+                "allowing the requested motion. Requested animation: " + prompt
+            )
+        elif refs:
             # Treat the first image as a source canvas instead of a loose visual
             # reference so short edit instructions do not trigger a redesign.
             prompt = (
@@ -1247,6 +1301,12 @@ class ProviderCodex(ProviderOpenAIResponses):
                 + "Requested edit: "
                 + prompt
             )
+        gif_frames, gif_fps = (0, 0)
+        if animated:
+            gif_frames, gif_fps = validate_gif_settings(
+                settings.get("gif_frames", GIF_DEFAULT_FRAMES),
+                settings.get("gif_fps", GIF_DEFAULT_FPS),
+            )
         api_base = _validated_codex_api_base(self.provider_config.get("api_base"))
         proxy = self.provider_config.get("proxy") or None
         model = await resolve_image_model(
@@ -1264,76 +1324,85 @@ class ProviderCodex(ProviderOpenAIResponses):
         endpoint = (
             f"{api_base}/images/edits" if refs else f"{api_base}/images/generations"
         )
-        logger.info(
-            "[Codex] Image request model=%s mode=%s references=%d quality=%s",
-            model,
-            "edit" if refs else "generate",
-            len(refs),
-            quality,
-        )
-
+        headers = {
+            "authorization": f"Bearer {token}",
+            "chatgpt-account-id": account_id,
+            "originator": "codex_cli_rs",
+            "content-type": "application/json",
+            "accept": "application/json",
+        }
+        try_native = animated and gif_frames <= GIF_NATIVE_MAX_FRAMES
+        formats = (True, False) if try_native else (False,)
         async with httpx.AsyncClient(proxy=proxy, timeout=300) as client:
-            resp = await client.post(
-                endpoint,
-                json=body,
-                headers={
-                    "authorization": f"Bearer {token}",
-                    "chatgpt-account-id": account_id,
-                    "originator": "codex_cli_rs",
-                    "content-type": "application/json",
-                    "accept": "application/json",
-                },
-            )
+            for native_gif in formats:
+                request_body = body.copy()
+                if native_gif:
+                    request_body.update(
+                        output_format="gif",
+                        frame_count=gif_frames,
+                        frame_duration_ms=round(100 / gif_fps) * 10,
+                    )
+                elif animated:
+                    columns = math.isqrt(gif_frames - 1) + 1
+                    rows = (gif_frames + columns - 1) // columns
+                    request_body["prompt"] = (
+                        f"Create ONE STATIC PNG animation sprite sheet with exactly {rows} "
+                        f"rows and {columns} columns, covering the entire canvas edge to edge. "
+                        f"The first {gif_frames} cells are successive animation frames, read "
+                        "left to right then top to bottom; leave any unused final cells blank. "
+                        "Every cell is the same size, with no gutters, borders, labels, "
+                        "numbers, text, or outer margins. Use the same character, visual "
+                        "style, background, camera and subject position in every cell. "
+                        "Show small progressive phases of the requested motion, not "
+                        "unrelated poses. Make the last phase lead smoothly back to the first. "
+                        "Keep the complete subject inside each cell. Output a PNG sheet, "
+                        "not a GIF file; the client will slice and animate the cells. "
+                        "Requested animation: " + prompt
+                    )
+                logger.info(
+                    "[Codex] Image request model=%s mode=%s references=%d quality=%s format=%s",
+                    model,
+                    "edit" if refs else "generate",
+                    len(refs),
+                    quality,
+                    "gif" if native_gif else "png",
+                )
+                resp = await client.post(endpoint, json=request_body, headers=headers)
+                if resp.status_code in (200, 401, 403):
+                    break
+                message, code = _image_error_fields(resp)
+                # Do not repeat a possibly billed request unless GIF was refused outright.
+                if not (
+                    native_gif
+                    and resp.status_code == 400
+                    and message.casefold().rstrip(".")
+                    in {
+                        "gif output is not enabled for this request",
+                        "gif output is not supported for this model",
+                    }
+                ):
+                    break
+                logger.info(
+                    "[Codex] Native GIF is unavailable for model %s; using a PNG storyboard.",
+                    model,
+                )
         if resp.status_code in (401, 403):
             raise PermissionError(
                 f"令牌无效或已过期（HTTP {resp.status_code}），请重新 /codex_login。"
             )
         if resp.status_code != 200:
-            detail = ""
-            if len(resp.content) <= 64 * 1024:
-                try:
-                    error_payload = resp.json()
-                except ValueError:
-                    error_payload = None
-                if isinstance(error_payload, dict):
-                    provider_error = error_payload.get("error")
-                    if isinstance(provider_error, dict):
-                        raw_message = provider_error.get("message")
-                        raw_code = provider_error.get("code") or provider_error.get(
-                            "type"
-                        )
-                        message = (
-                            _safe_provider_detail(raw_message)
-                            if raw_message is not None
-                            else ""
-                        )
-                        code = (
-                            _safe_provider_detail(raw_code)
-                            if raw_code is not None
-                            else ""
-                        )
-                    else:
-                        message = (
-                            _safe_provider_detail(provider_error)
-                            if provider_error is not None
-                            else ""
-                        )
-                        code = ""
-                    if "rejected by the safety system" in message.lower():
-                        request_id = re.search(
-                            r"\brequest ID ([A-Za-z0-9-]{8,})",
-                            message,
-                            re.IGNORECASE,
-                        )
-                        detail = "请求被 OpenAI 安全系统拒绝，请调整提示词或参考图片"
-                        if request_id:
-                            detail += f"（request_id={request_id.group(1)}）"
-                    elif message:
-                        detail = message
-                        if code and code.lower() not in message.lower():
-                            detail += f"（code={code}）"
-                    elif code:
-                        detail = f"上游错误代码：{code}"
+            detail = message
+            if "rejected by the safety system" in message.lower():
+                request_id = re.search(
+                    r"\brequest ID ([A-Za-z0-9-]{8,})", message, re.IGNORECASE
+                )
+                detail = "请求被 OpenAI 安全系统拒绝，请调整提示词或参考图片"
+                if request_id:
+                    detail += f"（request_id={request_id.group(1)}）"
+            elif code and not message:
+                detail = f"上游错误代码：{code}"
+            elif code and code.lower() not in message.lower():
+                detail += f"（code={code}）"
             if detail:
                 logger.warning(
                     "[Codex] Image request failed HTTP %d: %s",
@@ -1373,8 +1442,23 @@ class ProviderCodex(ProviderOpenAIResponses):
             raise RuntimeError("图片生成响应包含无效的 Base64 数据。") from e
         if len(image_data) > CODEX_IMAGE_MAX_OUTPUT_BYTES:
             raise RuntimeError("图片生成响应超过 25 MiB 安全上限。")
+        if native_gif:
+            try:
+                await asyncio.to_thread(validate_native_gif, image_data)
+            except ValueError as e:
+                raise RuntimeError(f"原生 GIF 校验失败：{e}") from e
+            return image_data
         if not image_data.startswith(b"\x89PNG\r\n\x1a\n"):
             raise RuntimeError("图片生成响应不是有效的 PNG 文件。")
+        if animated:
+            try:
+                image_data = await asyncio.to_thread(
+                    sprite_sheet_to_gif, image_data, gif_frames, gif_fps
+                )
+            except ValueError as e:
+                raise RuntimeError(f"GIF 分镜合成失败：{e}") from e
+            if len(image_data) > CODEX_IMAGE_MAX_OUTPUT_BYTES:
+                raise RuntimeError("合成 GIF 超过 25 MiB 安全上限，请减少分镜数量。")
         return image_data
 
     async def search_web(self, query: str) -> dict:

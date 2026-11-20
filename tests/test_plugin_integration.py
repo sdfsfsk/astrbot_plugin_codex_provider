@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from astrbot.core.provider.register import provider_cls_map
+from astrbot.core.provider.register import llm_tools, provider_cls_map
 from astrbot_plugin_codex_provider import main as plugin_main
 
 
@@ -68,6 +68,7 @@ def test_tool_schemas_require_primary_args_and_default_reference_mode() -> None:
             "properties": {
                 "prompt": {"type": "string"},
                 "use_reference_images": {"type": "boolean"},
+                "animated": {"type": "boolean"},
             },
         }
     )
@@ -92,7 +93,14 @@ def test_tool_schemas_require_primary_args_and_default_reference_mode() -> None:
     assert (
         image_tool.parameters["properties"]["use_reference_images"]["default"] is True
     )
+    assert image_tool.parameters["properties"]["animated"]["default"] is False
     assert search_tool.parameters["required"] == ["query"]
+
+
+def test_registered_image_tool_exposes_animation_flag() -> None:
+    tool = llm_tools.get_func("codex_generate_image")
+    assert tool is not None
+    assert tool.parameters["properties"]["animated"]["type"] == "boolean"
 
 
 @pytest.mark.asyncio
@@ -276,3 +284,61 @@ def test_generated_images_use_managed_temp_root(tmp_path, monkeypatch) -> None:
 
     assert path.parent == tmp_path / "data" / "temp" / "astrbot_plugin_codex_provider"
     assert path.read_bytes() == b"png"
+
+
+@pytest.mark.asyncio
+async def test_gif_settings_command_persists_and_updates_runtime(monkeypatch) -> None:
+    from astrbot_plugin_codex_provider import codex_source
+
+    settings = codex_source.get_codex_settings()
+    monkeypatch.setattr(codex_source, "_PLUGIN_SETTINGS", settings)
+    config = FakeConfig(image_quality="high", gif_frames=9, gif_fps=10)
+    plugin = _plugin(FakeContext(), config)
+
+    output = [part async for part in plugin.codex_gif_frames(FakeEvent(), "16", "12")]
+
+    assert config["gif_frames"] == settings["gif_frames"] == 16
+    assert config["gif_fps"] == settings["gif_fps"] == 12
+    assert config["image_quality"] == "high"
+    assert config.saved == 1
+    assert "16 帧" in output[0] and "12 FPS" in output[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", ["1", "37", "9.5", "invalid"])
+async def test_gif_settings_command_rejects_invalid_counts(monkeypatch, count) -> None:
+    from astrbot_plugin_codex_provider import codex_source
+
+    settings = codex_source.get_codex_settings()
+    monkeypatch.setattr(codex_source, "_PLUGIN_SETTINGS", settings)
+    original = dict(settings)
+    config = FakeConfig(gif_frames=9, gif_fps=10)
+    plugin = _plugin(FakeContext(), config)
+
+    output = [part async for part in plugin.codex_gif_frames(FakeEvent(), count)]
+
+    assert config.saved == 0
+    assert config == {"gif_frames": 9, "gif_fps": 10}
+    assert settings == original
+    assert "❌" in output[0]
+
+
+@pytest.mark.asyncio
+async def test_gif_settings_save_failure_rolls_back(monkeypatch) -> None:
+    from astrbot_plugin_codex_provider import codex_source
+
+    settings = codex_source.get_codex_settings()
+    monkeypatch.setattr(codex_source, "_PLUGIN_SETTINGS", settings)
+    original = dict(settings)
+    config = FakeConfig(gif_frames=9, gif_fps=10)
+    plugin = _plugin(FakeContext(), config)
+
+    def fail_save():
+        raise OSError("not writable")
+
+    monkeypatch.setattr(config, "save_config", fail_save)
+    output = [part async for part in plugin.codex_gif_frames(FakeEvent(), "25", "20")]
+
+    assert config == {"gif_frames": 9, "gif_fps": 10}
+    assert settings == original
+    assert "保存失败" in output[0]

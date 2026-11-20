@@ -13,6 +13,8 @@ IMAGE_MODEL_CACHE_SECONDS = 6 * 60 * 60
 IMAGE_MODEL_RETRY_SECONDS = 5 * 60
 IMAGE_MODEL_CATALOG_MAX_BYTES = 2 * 1024 * 1024
 FALLBACK_IMAGE_MODELS = (
+    "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
     "gpt-image-2.5-flare",
     "gpt-image-2.5-sunburst",
     "gpt-image-2",
@@ -29,7 +31,7 @@ def normalize_image_model(value: str) -> str:
     ):
         raise ValueError(
             "图片模型必须填写 auto 或有效的 gpt-image- 模型 ID，"
-            "例如 gpt-image-2.5-flare；不能填写对话模型。"
+            "例如 gpt-image-2.6-flare；不能填写对话模型。"
         )
     return model
 

@@ -12,7 +12,7 @@
 - **代理支持**：默认 `http://127.0.0.1:10808`（v2rayN 混合端口），可改为 Clash（`7890`）等任意 HTTP/SOCKS 代理，留空则直连；模型请求与订阅查询均走代理
 - **实时模型发现**。WebUI 每次点击「获取模型列表」时，插件会读取官方 Codex CLI 最新稳定版本，再用当前登录账号请求 Codex 的模型目录。也可以在插件配置里固定客户端版本。
 - **订阅查询**：`/codex_usage` 命令查询订阅额度（5 小时窗口 / 周窗口 / 附加限额 / 令牌有效期）
-- **图片生成与编辑**：`/codex_image` 指令 + LLM 工具 `codex_generate_image`，默认自动获取官方目录中的最新图片模型（支持 GPT Image 2.5），也可在插件配置或指令中固定模型；当前消息或引用消息带图时自动走编辑端点，支持最多 5 张有效参考图
+- **图片生成、编辑与 GIF**：`/codex_image` 指令 + LLM 工具 `codex_generate_image`，自动发现最新图片模型（含 GPT Image 2.6），也可固定模型；附加或引用图片时走编辑端点，支持最多 5 张参考图。GIF 优先使用原生输出，未开放时可通过分镜合成
 - **联网搜索**：LLM 工具 `codex_web_search` 调用 Codex 自带搜索（`alpha/search`），支持实时/索引/缓存三种模式；插件配置可一键强制禁用 AstrBot 自带联网
 - **推理深度可调**：插件配置下拉框或 `/codex_reasoning` 指令，五档可选
 - **1.5 倍速模式**：插件配置或 `/codex_fast` 指令开关 priority 服务层级
@@ -90,6 +90,8 @@
 | `search_context_size` | `medium` | 搜索结果规模：low / medium / high |
 | `image_model` | `auto` | 在线获取最新图片模型；也可填写具体 `gpt-image-` 模型 ID，或用 `/codex_image_model` 查看、切换、刷新 |
 | `image_quality` | `auto` | 图片输出质量，与自动选模独立；改图追求画风一致建议锁 `high` |
+| `gif_frames` | `9` | GIF 帧数，2～36；2～16 帧优先请求原生输出，可用 `/codex_gif_frames` 修改 |
+| `gif_fps` | `10` | GIF 目标播放帧率，1～30 FPS |
 
 ### 推理深度（reasoning_effort）
 
@@ -119,7 +121,8 @@
 | `/codex_reasoning [级别]` | 管理员查看或设置推理深度（minimal/low/medium/high/xhigh） |
 | `/codex_fast [on/off]` | 管理员查看或开关 1.5 倍速模式 |
 | `/codex_image_model [auto / 模型ID / list / refresh]` | 管理员查看、选择或刷新图片模型；设置自动保存，与插件配置共用 |
-| `/codex_image <描述>` | 用配置的图片模型生成图片；消息附加/引用图片时为改图模式（最多 5 张参考图） |
+| `/codex_image <描述>` | 生成或编辑图片；包含 GIF/动图等描述时生成 GIF（最多 5 张参考图） |
+| `/codex_gif_frames [帧数] [FPS]` | 管理员查看或保存 GIF 帧数与播放帧率，默认 9 帧、10 FPS |
 
 另注册 LLM 工具 `codex_generate_image` 与 `codex_web_search`，LLM 可在对话中自主调用生成图片、编辑当前或引用消息中的图片、联网搜索。`codex_generate_image` 默认使用消息内参考图；仅当用户明确要求忽略附图并从零生成时，才传入 `use_reference_images=false`。
 
@@ -137,15 +140,25 @@
 | `/codex_image_model list` | 查看图片模型候选列表 |
 | `/codex_image_model refresh` | 立即重新获取官方目录，明确提示刷新成功及模型数量，或刷新失败及备用来源；不改变手动选模设置 |
 | `/codex_image_model auto` | 使用自动模式，跟随官方目录中的最新一代 |
-| `/codex_image_model gpt-image-2.5-sunburst` | 固定使用 2.5 Sunburst |
-| `/codex_image_model gpt-image-2.5-flare` | 固定使用 2.5 Flare |
+| `/codex_image_model gpt-image-2.6-sunburst` | 固定使用 2.6 Sunburst |
+| `/codex_image_model gpt-image-2.6-flare` | 固定使用 2.6 Flare |
 | `/codex_image_model gpt-image-2` | 手动选择旧版 Image 2 |
 
 - 官方目录缓存 6 小时，到期后在下次自动选模或查询时刷新；并发请求共用一次查询。访问目录使用提供商配置的代理，不发送 OAuth 凭据，也不跟随重定向。
-- 获取失败时使用进程内上次成功目录；尚无成功目录时使用内置备用目录（2.5 Flare、2.5 Sunburst、Image 2）。查询指令和日志会明确提示失败，5 分钟后下次调用重试；`refresh` 可立即重试。重载插件会清除目录缓存。
+- 获取失败时使用进程内上次成功目录；尚无成功目录时使用内置备用目录（优先 Images 2.6，保留 2.5 和 Image 2）。查询指令和日志会明确提示失败，5 分钟后下次调用重试；`refresh` 可立即重试。重载插件会清除目录缓存。
 - 手动模型允许填写未来的 `gpt-image-` 模型 ID，不必等插件添加下拉选项；手动模式生成图片时不访问模型目录。模型是否受支持仍由上游校验。
 - `image_quality` 与 `image_model` 独立；升级保留原质量设置。文生图与改图共用选模设置，进度提示显示实际请求的模型名。
-- [Images 2.5 官方发布说明](https://openai.com/index/introducing-chatgpt-images-2-5/)介绍了 Sunburst 和 Flare。此次升级验证中，两者均通过 Codex 订阅图片生成接口返回 HTTP 200 和有效 PNG；官方目录当时排列为 Sunburst、Flare。
+
+### GIF 动图：优先使用原生输出（v1.8.0）
+
+发送 `/codex_image 让角色眨眼，生成循环 GIF`，也可以附图或引用带图消息。命令描述包含 `GIF`、`动图`、`动态表情`或`动起来`时会请求 GIF；LLM 工具也可显式设置 `animated=true`。普通图片生成和编辑仍返回 PNG。
+
+OpenAI 的 [Images 2.6 发布说明](https://openai.com/index/introducing-images-2-6/)、[文生图 API](https://developers.openai.com/api/reference/resources/images/methods/generate)和[编辑 API](https://developers.openai.com/api/reference/resources/images/methods/edit)已公开 GIF 输出。插件沿用现有 Codex 订阅端点，根据 [Codex 源码](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/images.rs)发送顶层字段 `output_format: "gif"`、`frame_count` 和 `frame_duration_ms`，不需要额外 API Key。公开 API 支持不代表订阅账号已获 GIF 预览权限；实际以 Codex 上游响应为准。
+
+- `gif_frames`：默认 **9**，范围 **2～36**。**2～16 帧**优先请求原生 GIF，校验为多帧后直接发送原始文件；如果上游以 HTTP 400 明确拒绝 GIF（例如 `GIF output is not enabled for this request.`），才用原模型发一次分镜请求。**17～36 帧**直接生成分镜，不截断用户设置。
+- `gif_fps`：默认 **10 FPS**，范围 **1～30**。原生 GIF 将帧间隔取整到最接近的 10 毫秒；分镜合成也以 10 毫秒为单位近似。管理员用 `/codex_gif_frames` 查看，或用 `/codex_gif_frames 16 10` 保存帧数和帧率。
+- 分镜模式用 Pillow 切片并合成循环 GIF，无需 FFmpeg；同一张分镜中格子越多，每格分辨率越低，单帧最长边限制为 512 像素。重复帧可能合并，但会保留累计播放时长。
+- 内容审核拒绝、鉴权失败、限流、超时、其他上游错误或无效图片不会触发第二次生成。插件不把普通 PNG 或单帧 GIF 当成原生动图发送。
 
 ### 图片编辑说明
 
@@ -243,7 +256,7 @@ Codex 订阅用量
 
 ## 开发验证
 
-测试需要 AstrBot 源码环境以及 `pytest`、`pytest-asyncio`，当前仓库回归范围覆盖 OAuth store/刷新、安全端点、Responses SSE、工具 schema、搜索策略、引用、图片编辑，以及对话/图片模型发现、图片目录缓存与失败回退、设置指令持久化和实际图片请求的模型透传：
+测试需要 AstrBot 源码环境以及 `pytest`、`pytest-asyncio`。回归覆盖 OAuth、Responses SSE、工具 schema、模型发现、图片生成与编辑，以及原生 GIF、分镜回退和 OneBot 动图发送：
 
 ```powershell
 $env:PYTHONPATH = "H:\\path\\to\\AstrBot"

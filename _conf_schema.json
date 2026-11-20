@@ -50,7 +50,7 @@
   "image_model": {
     "description": "图片生成与编辑模型",
     "type": "string",
-    "hint": "默认 auto：在线读取 OpenAI 官方图片模型目录，按数字版本选最新，同版本遵循官方排列顺序；缓存 6 小时。也可手动填 gpt-image-2.5-sunburst、gpt-image-2.5-flare 或其他 gpt-image- 模型 ID。指令 /codex_image_model 可查看、切换和刷新；手动选择固定模型，不自动替换。",
+    "hint": "默认 auto：在线读取 OpenAI 官方图片模型目录，按数字版本选最新，同版本遵循官方排列顺序；缓存 6 小时。也可手动填 gpt-image-2.6-sunburst、gpt-image-2.6-flare 或其他 gpt-image- 模型 ID。指令 /codex_image_model 可查看、切换和刷新；手动选择固定模型，不自动替换。",
     "default": "auto"
   },
   "image_quality": {
@@ -60,5 +60,17 @@
     "options": ["auto", "high", "medium", "low"],
     "labels": ["自动（默认）", "高", "中", "低"],
     "default": "auto"
+  },
+  "gif_frames": {
+    "description": "GIF 帧数",
+    "type": "int",
+    "hint": "范围 2～36。2～16 帧优先请求原生 GIF，若上游明确未开通或不支持则改用 PNG 分镜合成；17～36 帧直接合成。也可用 /codex_gif_frames 修改。",
+    "default": 9
+  },
+  "gif_fps": {
+    "description": "GIF 播放帧率",
+    "type": "int",
+    "hint": "范围 1～30，默认 10 FPS；GIF 帧延迟以 10 毫秒为单位近似。指令 /codex_gif_frames 16 10 可同时设置。",
+    "default": 10
   }
 }

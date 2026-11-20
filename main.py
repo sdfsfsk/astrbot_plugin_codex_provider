@@ -38,6 +38,7 @@ from .codex_auth import (
 )
 from .codex_source import (
     CODEX_DEFAULT_PROXY,
+    CODEX_GIF_REQUEST_PATTERN,
     CODEX_REASONING_EFFORTS,
     ProviderCodex,
     _register_codex_provider,
@@ -46,6 +47,14 @@ from .codex_source import (
     format_codex_usage,
     get_codex_settings,
     update_codex_settings,
+)
+from .gif_animation import (
+    GIF_DEFAULT_FPS,
+    GIF_DEFAULT_FRAMES,
+    GIF_MAX_FPS,
+    GIF_MAX_FRAMES,
+    GIF_NATIVE_MAX_FRAMES,
+    validate_gif_settings,
 )
 from .image_models import (
     image_model_discovery,
@@ -58,7 +67,7 @@ from .image_models import (
     "astrbot_plugin_codex_provider",
     "Matsuko",
     "OpenAI Codex（ChatGPT 订阅）模型服务提供商：令牌登录、代理支持、订阅额度查询",
-    "1.6.4",
+    "1.8.0",
     "https://github.com/sdfsfsk/astrbot_plugin_codex_provider",
 )
 class CodexProviderPlugin(Star):
@@ -140,7 +149,10 @@ class CodexProviderPlugin(Star):
         """Apply required/default constraints missing from AstrBot's decorator."""
         manager = self.context.get_llm_tool_manager()
         specifications = {
-            "codex_generate_image": ("prompt", {"use_reference_images": True}),
+            "codex_generate_image": (
+                "prompt",
+                {"use_reference_images": True, "animated": False},
+            ),
             "codex_web_search": ("query", {}),
         }
         for name, (required, defaults) in specifications.items():
@@ -571,12 +583,59 @@ class CodexProviderPlugin(Star):
         )
         yield event.plain_result("\n".join(lines))
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("codex_gif_frames")
+    async def codex_gif_frames(
+        self, event: AstrMessageEvent, count: str = "", fps: str = ""
+    ):
+        """View or persist GIF frame count and playback settings.
+
+        Args:
+            event: Administrator command event.
+            count: Optional animation frame count.
+            fps: Optional playback rate in frames per second.
+        """
+        settings = get_codex_settings()
+        frames = settings.get("gif_frames", GIF_DEFAULT_FRAMES)
+        rate = settings.get("gif_fps", GIF_DEFAULT_FPS)
+        if count:
+            try:
+                frames, rate = validate_gif_settings(
+                    int(count), int(fps) if fps else rate
+                )
+            except ValueError as exc:
+                yield event.plain_result(f"❌ {exc}\n用法：/codex_gif_frames 16 10")
+                return
+            previous = {key: self.config.get(key) for key in ("gif_frames", "gif_fps")}
+            self.config.update(gif_frames=frames, gif_fps=rate)
+            try:
+                self.config.save_config()
+            except OSError:
+                for key, value in previous.items():
+                    if value is None:
+                        self.config.pop(key, None)
+                    else:
+                        self.config[key] = value
+                yield event.plain_result("❌ GIF 设置保存失败，未修改运行参数。")
+                return
+            update_codex_settings({"gif_frames": frames, "gif_fps": rate})
+        yield event.plain_result(
+            f"GIF 设置：{frames} 帧；目标播放帧率：{rate} FPS。\n"
+            f"用法：/codex_gif_frames <2～{GIF_MAX_FRAMES}> [1～{GIF_MAX_FPS} FPS]\n"
+            f"2～{GIF_NATIVE_MAX_FRAMES} 帧优先请求原生 GIF；"
+            f"超过 {GIF_NATIVE_MAX_FRAMES} 帧仅使用本地分镜合成。"
+        )
+
     @staticmethod
     def _save_generated_image(data: bytes) -> Path:
-        """Save generated PNG bytes under AstrBot's managed temp directory."""
+        """Save generated PNG or GIF bytes under AstrBot's managed temp directory."""
         images_dir = Path(get_astrbot_temp_path()) / "astrbot_plugin_codex_provider"
         images_dir.mkdir(parents=True, exist_ok=True)
-        path = images_dir / f"generated-{int(time.time())}-{secrets.token_hex(4)}.png"
+        extension = ".gif" if data.startswith((b"GIF87a", b"GIF89a")) else ".png"
+        path = (
+            images_dir
+            / f"generated-{int(time.time())}-{secrets.token_hex(4)}{extension}"
+        )
         path.write_bytes(data)
         return path
 
@@ -667,11 +726,16 @@ class CodexProviderPlugin(Star):
             yield event.plain_result(f"❌ {e}")
             return
         action = "编辑" if references else "生成"
+        animated = bool(CODEX_GIF_REQUEST_PATTERN.search(prompt))
+        kind = "GIF 动图" if animated else "图片"
         yield event.plain_result(
-            f"🎨 图片{action}中（{model}），一般需要 30 秒到 2 分钟，请稍等喵～"
+            f"🎨 {kind}{action}中（{model}），一般需要 30 秒到 2 分钟，请稍等喵～"
         )
         try:
-            data = await provider.generate_image(prompt, references, model=model)
+            options = {"animated": True} if animated else {}
+            data = await provider.generate_image(
+                prompt, references, model=model, **options
+            )
         except (ValueError, PermissionError, RuntimeError, httpx.HTTPError) as e:
             yield event.plain_result(f"❌ {e}")
             return
@@ -684,12 +748,19 @@ class CodexProviderPlugin(Star):
         event: AstrMessageEvent,
         prompt: str = "",
         use_reference_images: bool = True,
+        animated: bool = False,
     ) -> str:
-        """使用插件配置的 ChatGPT Codex 订阅图片模型生成或编辑图片并直接发送给用户。当前消息或引用消息带图时，默认将图片作为编辑输入；只有用户明确要求忽略附图并从零生成时，才把 use_reference_images 设为 false。用户要求继续编辑旧图但本轮没有当前或引用图片时，先请用户引用或重发图片，不要把描述静默当成全新生成。
+        """使用配置的 ChatGPT Codex 订阅图片模型生成或编辑图片并直接发送给用户。
+
+        当前或引用消息带图时默认使用参考图。只有用户明确要求忽略附图时才将
+        use_reference_images 设为 false；编辑旧图但本轮无图时，先请用户引用或重发。
+        用户要求动图时将 animated 设为 true。插件按配置的帧数与帧率请求原生 GIF
+        或合成分镜，不要只在 prompt 中声称修改这些参数。
 
         Args:
-            prompt(string): 完整的生成或编辑指令；编辑时必须明确只改什么、其余内容保持不变
-            use_reference_images(bool): 是否使用当前消息和引用消息中的图片作为编辑输入，默认 true
+            prompt(string): 完整的生成或编辑指令；编辑时明确只改什么、其余内容保持不变
+            use_reference_images(bool): 是否使用当前或引用消息中的参考图，默认 true
+            animated(bool): 是否输出 GIF 动图，默认 false
         """
         provider = self._get_codex_provider()
         if provider is None:
@@ -703,6 +774,8 @@ class CodexProviderPlugin(Star):
         except (ValueError, httpx.HTTPError) as e:
             return f"图片编辑失败：{e}"
         action = "编辑" if references else "生成"
+        animated = animated or bool(CODEX_GIF_REQUEST_PATTERN.search(prompt))
+        kind = "GIF 动图" if animated else "图片"
         try:
             model = await resolve_image_model(
                 get_codex_settings()["image_model"],
@@ -710,17 +783,19 @@ class CodexProviderPlugin(Star):
             )
             await event.send(
                 event.plain_result(
-                    f"🎨 图片{action}中（{model}），一般需要 30 秒到 2 分钟，请稍等喵～"
+                    f"🎨 {kind}{action}中（{model}），一般需要 30 秒到 2 分钟，请稍等喵～"
                 )
             )
-            data = await provider.generate_image(prompt, references, model=model)
+            options = {"animated": True} if animated else {}
+            data = await provider.generate_image(
+                prompt, references, model=model, **options
+            )
         except (ValueError, PermissionError, RuntimeError, httpx.HTTPError) as e:
-            return f"图片{action}失败：{e}"
+            return f"{kind}{action}失败：{e}"
         path = self._save_generated_image(data)
         await event.send(event.image_result(str(path)))
-        return (
-            f"图片已{action}并直接发送给用户，无需在回复中描述图片内容或声称无法发送。"
-        )
+        kind = "GIF 动图" if path.suffix.lower() == ".gif" else "图片"
+        return f"{kind}已{action}并直接发送给用户，无需在回复中描述图片内容或声称无法发送。"
 
     @filter.llm_tool(name="codex_web_search")
     async def codex_web_search(
