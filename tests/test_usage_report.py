@@ -1,14 +1,9 @@
-"""Exercise the real provider-stat query and pricing fallback."""
-
-from contextlib import asynccontextmanager
-from types import SimpleNamespace
+"""Exercise account-scoped persisted usage and real-time pricing."""
 
 import httpx
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from astrbot.core.db.po import ProviderStat
-from astrbot_plugin_codex_provider import codex_usage
+from astrbot_plugin_codex_provider import codex_usage, usage_store
 
 PRICING = """
 ### Standard pricing data
@@ -30,69 +25,39 @@ PRICING = """
 @pytest.mark.asyncio
 @pytest.mark.parametrize("price_status", [200, 503])
 async def test_summary_reads_recorded_models_and_public_prices(
-    monkeypatch, price_status
+    monkeypatch, tmp_path, price_status
 ) -> None:
-    engine = create_async_engine("sqlite+aiosqlite://")
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(ProviderStat.__table__.create)
-        sessions = async_sessionmaker(engine)
-        async with sessions() as session:
-            for provider, model, uncached, cached, output in [
-                ("codex-one", "latest-codex", 1000, 2000, 300),
-                ("codex-two", "latest-codex", 1000, 0, 100),
-                ("codex-two", "no-cache-price", 0, 0, 20),
-                ("other", "latest-codex", 9000, 9000, 0),
-                ("codex-one", "no-recorded-tokens", 0, 0, 0),
-            ]:
-                session.add(
-                    ProviderStat(
-                        umo="test",
-                        provider_id=provider,
-                        provider_model=model,
-                        token_input_other=uncached,
-                        token_input_cached=cached,
-                        token_output=output,
-                    )
-                )
-            await session.commit()
+    monkeypatch.setenv("ASTRBOT_ROOT", str(tmp_path))
+    usage_store.record_usage("alpha", "response-1", "latest-codex", 3000, 2000, 300)
+    usage_store.record_usage("alpha", "response-1", "latest-codex", 3000, 2000, 300)
+    usage_store.record_usage("alpha", "response-2", "latest-codex", 1000, 0, 100)
+    usage_store.record_usage("alpha", "response-3", "no-cache-price", 0, None, 20)
+    usage_store.record_usage("alpha", "response-4", "gpt-5.4", 100, None, 10)
+    usage_store.record_usage("beta", "response-1", "other-model", 9000, 100, 11)
+    async_client = httpx.AsyncClient
+    requests = []
 
-        @asynccontextmanager
-        async def get_db():
-            async with sessions() as session:
-                yield session
+    def handler(request):
+        requests.append(request)
+        assert str(request.url) == codex_usage.OPENAI_PRICING_URL
+        assert "authorization" not in request.headers
+        assert "chatgpt-account-id" not in request.headers
+        return httpx.Response(price_status, text=PRICING)
 
-        async_client = httpx.AsyncClient
-        requests = []
-
-        def handler(request):
-            requests.append(request)
-            assert str(request.url) == codex_usage.OPENAI_PRICING_URL
-            assert "authorization" not in request.headers
-            assert "chatgpt-account-id" not in request.headers
-            return httpx.Response(price_status, text=PRICING)
-
-        monkeypatch.setattr(
-            httpx,
-            "AsyncClient",
-            lambda **kwargs: async_client(
-                transport=httpx.MockTransport(handler), **kwargs
-            ),
-        )
-        db = SimpleNamespace(get_db=get_db)
-        report = await codex_usage.format_model_usage(
-            db, ["codex-one", "codex-two"], None
-        )
-        assert "latest-codex · 4,400 Token" in report
-        assert "输入 4,000 · 输出 400 · 缓存命中 50.0%（2,000 Token）" in report
-        assert "no-cache-price · 20 Token · 暂无报价" in report
-        assert "no-recorded-tokens" not in report
-        if price_status == 200:
-            assert "约 $0.0082" in report
-        else:
-            assert "latest-codex · 4,400 Token · 暂无报价" in report
-
-        await codex_usage.format_model_usage(db, ["codex-one"], None)
-        assert len(requests) == 2
-    finally:
-        await engine.dispose()
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    report = await codex_usage.format_model_usage("alpha", None)
+    model_line = "latest-codex · 4,400 Token · 入 4,000 / 出 400 · 缓存命中 50.0%"
+    assert report == [
+        model_line + (" · 约 $0.0082" if price_status == 200 else ""),
+        "gpt-5.4 · 110 Token · 入 100 / 出 10",
+        "no-cache-price · 20 Token",
+    ]
+    assert usage_store.read_usage("beta") == [("other-model", 9000, 100, 11, 9000)]
+    assert await codex_usage.format_model_usage("unrecorded", None) == []
+    assert len(requests) == 1
+    await codex_usage.format_model_usage("alpha", None)
+    assert len(requests) == 2

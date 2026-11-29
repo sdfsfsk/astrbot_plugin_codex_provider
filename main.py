@@ -18,7 +18,8 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 from astrbot.core.config.astrbot_config import AstrBotConfig
-from astrbot.core.message.components import Image, Reply
+from astrbot.core.message.components import Image, Plain, Reply
+from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.utils.astrbot_path import (
     get_astrbot_data_path,
     get_astrbot_plugin_data_path,
@@ -44,11 +45,12 @@ from .codex_source import (
     _register_codex_provider,
     _unregister_codex_provider,
     codex_token_expiry,
+    codex_usage_account,
     format_codex_usage,
     get_codex_settings,
     update_codex_settings,
 )
-from .codex_usage import format_model_usage
+from .codex_usage import format_model_usage, normalize_model_id
 from .gif_animation import (
     GIF_DEFAULT_FPS,
     GIF_DEFAULT_FRAMES,
@@ -68,7 +70,7 @@ from .image_models import (
     "astrbot_plugin_codex_provider",
     "Matsuko",
     "OpenAI Codex（ChatGPT 订阅）模型服务提供商：令牌登录、代理支持、订阅额度查询",
-    "1.9.0",
+    "1.10.0",
     "https://github.com/sdfsfsk/astrbot_plugin_codex_provider",
 )
 class CodexProviderPlugin(Star):
@@ -445,8 +447,18 @@ class CodexProviderPlugin(Star):
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("codex_usage")
     async def codex_usage(self, event: AstrMessageEvent):
-        """查询 Codex 订阅额度、重置卡和本机对话用量"""
-        provider = self._get_codex_provider()
+        """查看当前 Codex 账号的额度、重置卡与对话用量。"""
+        try:
+            current = await self.context.get_using_provider_async(
+                event.unified_msg_origin
+            )
+        except ValueError:
+            current = None
+        provider = (
+            current
+            if isinstance(current, ProviderCodex)
+            else self._get_codex_provider()
+        )
         if provider is None:
             yield event.plain_result(
                 "未找到已启用的 Codex 服务提供商。\n"
@@ -454,32 +466,56 @@ class CodexProviderPlugin(Star):
                 "或直接发送 /codex_login 登录后按引导创建。"
             )
             return
+        account = None
+        plan = None
         try:
-            usage = await provider.fetch_usage()
-            subscription = format_codex_usage(usage, provider.get_current_key())
+            token = await provider.usage_token()
+            account = codex_usage_account(token)
+            usage = await provider.fetch_usage(token=token)
+            subscription = format_codex_usage(usage)
+            plan = normalize_model_id(usage.get("plan_type"))
         except httpx.HTTPStatusError as e:
-            subscription = f"查询 Codex 订阅用量失败（HTTP {e.response.status_code}）"
+            subscription = [f"额度查询失败（HTTP {e.response.status_code}）"]
         except (httpx.HTTPError, httpx.InvalidURL) as e:
-            subscription = (
-                f"查询 Codex 订阅用量失败（{type(e).__name__}），请检查代理。"
+            subscription = [f"额度查询失败（{type(e).__name__}）"]
+        except PermissionError:
+            subscription = ["Codex 登录已失效"]
+        except ValueError:
+            subscription = ["Codex 登录或代理配置无效"]
+        except (OSError, RuntimeError):
+            subscription = ["额度查询失败"]
+        model_usage = (
+            await format_model_usage(
+                account, provider.provider_config.get("proxy") or None
             )
-        except (ValueError, PermissionError, RuntimeError) as e:
-            subscription = f"查询 Codex 订阅用量失败：{e}"
-
-        manager = self.context.provider_manager
-        provider_ids = [
-            config["id"]
-            for config in manager.providers_config
-            if config.get("id")
-            and manager.get_merged_provider_config(config).get("type")
-            == "codex_chat_completion"
-        ]
-        model_usage = await format_model_usage(
-            self.context.get_db(),
-            provider_ids,
-            provider.provider_config.get("proxy") or None,
+            if account
+            else []
         )
-        yield event.plain_result(f"{subscription}\n\n{model_usage}")
+
+        title = f"Codex 订阅用量 · {plan}" if plan else "Codex 订阅用量"
+        plain = "\n".join([title, *subscription])
+        if model_usage:
+            plain += "\n\n模型用量\n" + "\n".join(model_usage)
+        if event.get_platform_name() in {"qq_official", "qq_official_webhook"}:
+            blocks = [f"## {title}", *(f"- {line}" for line in subscription)]
+            if model_usage:
+                blocks.extend(
+                    ["", "**模型用量**", "", *(f"- {line}" for line in model_usage)]
+                )
+            # Keep authored Markdown intact when other plugins decorate LLM replies.
+            content = Plain("", convert=False)
+            content.text = "\n".join(blocks)
+            try:
+                await event.send(MessageChain(chain=[content]).use_markdown())
+            except Exception as exc:
+                logger.warning(
+                    "[Codex] QQ usage Markdown failed (%s).", type(exc).__name__
+                )
+                yield event.plain_result(plain).use_markdown(False).use_t2i(False)
+                return
+            event.stop_event()
+            return
+        yield event.plain_result(plain).use_t2i(False)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("codex_reasoning")

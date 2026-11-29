@@ -1,19 +1,25 @@
-"""Format Codex reset status and AstrBot's recorded chat usage."""
+"""Format subscription and recorded model usage for chat replies."""
 
+import asyncio
 import re
+import sqlite3
 from datetime import datetime
 from decimal import Decimal
 
 import httpx
-from sqlalchemy import func
-from sqlalchemy.exc import SQLAlchemyError
-from sqlmodel import col, select
 
 from astrbot import logger
-from astrbot.core.db import BaseDatabase
+
+from .usage_store import read_usage
 
 OPENAI_PRICING_URL = "https://developers.openai.com/api/docs/pricing.md"
 _USD_RATE = re.compile(r"\$([0-9]+(?:\.[0-9]+)?)")
+_MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
+
+
+def normalize_model_id(value: object) -> str | None:
+    """Validate a model ID before using it as a usage or pricing key."""
+    return value if isinstance(value, str) and _MODEL_ID.fullmatch(value) else None
 
 
 def format_reset_credits(summary: dict, details: dict) -> list[str]:
@@ -39,14 +45,11 @@ def format_reset_credits(summary: dict, details: dict) -> list[str]:
     if available is not None and applicable is not None and applicable > available:
         applicable = None
 
-    lines = [
-        f"重置卡库存：{available} 张"
-        if available is not None
-        else "重置卡库存：暂无法查询",
-        f"当前可用重置卡：{applicable} 张"
-        if applicable is not None
-        else "当前可用重置卡：暂无法查询",
-    ]
+    card_status = []
+    if available and available > 0:
+        card_status.append(f"{available} 张")
+    if applicable is not None and card_status:
+        card_status.append(f"可用 {applicable} 张")
     cards = details.get("credits")
     if available != 0 and isinstance(cards, list):
         expires = []
@@ -65,11 +68,11 @@ def format_reset_credits(summary: dict, details: dict) -> list[str]:
             except (ValueError, OverflowError):
                 continue
         if expires:
-            lines.append(f"重置卡最近到期：{min(expires).astimezone():%Y-%m-%d %H:%M}")
+            card_status.append(f"最早 {min(expires).astimezone():%m-%d %H:%M} 到期")
 
-    paid = details.get("immediate_reset_purchase_eligible")
-    status = "可用" if paid is True else "不可用" if paid is False else "暂无法查询"
-    lines.append(f"付费立即重置：{status}")
+    lines = ["重置卡 " + " · ".join(card_status)] if card_status else []
+    if details.get("immediate_reset_purchase_eligible") is True:
+        lines.append("可付费立即重置")
     return lines
 
 
@@ -105,8 +108,8 @@ def _parse_standard_prices(
             continue
         if columns is None or len(cells) <= max(columns):
             continue
-        model = cells[0].split(" (", 1)[0]
-        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model):
+        model = normalize_model_id(cells[0].split(" (", 1)[0])
+        if model is None:
             continue
         input_price, cached_price, output_price = (
             _USD_RATE.fullmatch(cells[column]) for column in columns
@@ -120,57 +123,11 @@ def _parse_standard_prices(
     return prices
 
 
-async def format_model_usage(
-    db: BaseDatabase, provider_ids: list[str], proxy: str | None
-) -> str:
-    """Summarize the locally recorded Codex chat tokens by configured model.
-
-    Args:
-        db: AstrBot database containing its existing provider statistics.
-        provider_ids: IDs of the configured Codex providers.
-        proxy: Optional provider proxy for the public OpenAI price catalog.
-
-    Returns:
-        Chat statistics and standard API cost estimates in USD.
-    """
-    # Import at query time so older AstrBot builds can still report live quotas.
-    heading = "本机 Codex 对话用量（AstrBot 累计）"
-    if not provider_ids:
-        return f"{heading}\n暂无已记录的对话用量"
+async def _fetch_prices(
+    proxy: str | None,
+) -> dict[str, tuple[Decimal, Decimal, Decimal]]:
+    """Read public API prices without sending account information."""
     try:
-        from astrbot.core.db.po import ProviderStat
-    except ImportError:
-        return f"{heading}\n当前 AstrBot 版本未提供用量统计"
-
-    uncached = col(ProviderStat.token_input_other)
-    cached = col(ProviderStat.token_input_cached)
-    output = col(ProviderStat.token_output)
-    model = col(ProviderStat.provider_model)
-    total = uncached + cached + output
-    try:
-        async with db.get_db() as session:
-            result = await session.execute(
-                select(model, func.sum(uncached), func.sum(cached), func.sum(output))
-                .where(
-                    col(ProviderStat.provider_id).in_(provider_ids),
-                    total > 0,
-                    uncached >= 0,
-                    cached >= 0,
-                    output >= 0,
-                )
-                .group_by(model)
-                .order_by(func.sum(total).desc(), model)
-            )
-            rows = result.all()
-    except SQLAlchemyError as exc:
-        logger.warning("[Codex] Local usage query failed (%s).", type(exc).__name__)
-        return f"{heading}\n暂无法读取对话用量"
-    if not rows:
-        return f"{heading}\n暂无已记录的对话用量"
-
-    prices = {}
-    try:
-        # The pricing request carries no account headers or model history.
         async with httpx.AsyncClient(
             proxy=proxy, timeout=6, follow_redirects=False
         ) as client:
@@ -183,28 +140,51 @@ async def format_model_usage(
             )
     except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
         logger.warning("[Codex] Public pricing lookup failed (%s).", type(exc).__name__)
+        return {}
+    return prices
 
-    lines = [heading, "美元为 OpenAI 当前 API 标准短上下文等效费用（估算）"]
-    for model_id, input_other, input_cached, output_tokens in rows:
-        input_tokens = input_other + input_cached
-        rate = f"{input_cached / input_tokens:.1%}" if input_tokens else "—"
+
+async def format_model_usage(account: str, proxy: str | None) -> list[str]:
+    """Format the recorded models for one Codex account.
+
+    Args:
+        account: The signed-in account whose usage is being queried.
+        proxy: Optional proxy for the public pricing request.
+
+    Returns:
+        One compact line per used model, or an empty list for a new account.
+    """
+    try:
+        rows = await asyncio.to_thread(read_usage, account)
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning("[Codex] Usage ledger read failed (%s).", type(exc).__name__)
+        return ["用量记录暂无法读取"]
+    if not rows:
+        return []
+
+    prices = await _fetch_prices(proxy)
+    lines = []
+    for model_id, input_tokens, input_cached, output_tokens, measured_input in rows:
+        fields = [f"{model_id} · {input_tokens + output_tokens:,} Token"]
+        if input_tokens and output_tokens:
+            fields.append(f"入 {input_tokens:,} / 出 {output_tokens:,}")
+        if measured_input:
+            rate_label = (
+                "缓存命中" if measured_input == input_tokens else "已知缓存命中"
+            )
+            fields.append(f"{rate_label} {input_cached / measured_input:.1%}")
         price = prices.get(model_id)
-        cost = "暂无报价"
-        if price is not None:
+        if price is not None and measured_input == input_tokens:
             input_price, cached_price, output_price = price
             usd = (
-                input_other * input_price
+                (input_tokens - input_cached) * input_price
                 + input_cached * cached_price
                 + output_tokens * output_price
             ) / 1_000_000
-            cost = (
+            fields.append(
                 f"约 ${usd:,.4f}"
                 if usd >= Decimal("0.0001") or not usd
-                else "< $0.0001"
+                else "低于 $0.0001"
             )
-        lines.append(
-            f"{model_id or '未知模型'} · {input_tokens + output_tokens:,} Token · {cost}\n"
-            f"输入 {input_tokens:,} · 输出 {output_tokens:,} · "
-            f"缓存命中 {rate}（{input_cached:,} Token）"
-        )
-    return "\n".join(lines)
+        lines.append(" · ".join(fields))
+    return lines

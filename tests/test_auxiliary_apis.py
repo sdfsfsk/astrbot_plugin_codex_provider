@@ -125,10 +125,9 @@ async def test_usage_refreshes_before_request(monkeypatch) -> None:
         assert request.headers["authorization"] == f"Bearer {token}"
         assert request.headers["chatgpt-account-id"] == "account"
     report = codex_source.format_codex_usage(usage)
-    assert "重置卡库存：2 张" in report
-    assert "当前可用重置卡：1 张" in report
-    assert "付费立即重置：不可用" in report
-    assert "重置卡最近到期：" in report and "2098" not in report
+    assert len(report) == 1
+    assert report[0].startswith("重置卡 2 张 · 可用 1 张 · 最早 ")
+    assert "到期" in report[0]
     assert "sensitive-card-id" not in str(usage)
 
 
@@ -162,10 +161,30 @@ async def test_reset_details_failure_keeps_live_usage(monkeypatch) -> None:
     )
     usage = await codex_source.ProviderCodex.fetch_usage(provider)
     report = codex_source.format_codex_usage(usage)
-    assert "订阅计划: plus" in report
-    assert "重置卡库存：1 张" in report
-    assert "当前可用重置卡：0 张" in report
-    assert "付费立即重置：暂无法查询" in report
+    assert report == ["重置卡 1 张 · 可用 0 张"]
+
+
+@pytest.mark.asyncio
+async def test_usage_query_can_reuse_the_report_credential(monkeypatch) -> None:
+    async_client = httpx.AsyncClient
+    token = _access_token()
+
+    def handler(request):
+        assert request.headers["authorization"] == f"Bearer {token}"
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(
+        codex_source.httpx,
+        "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    provider = SimpleNamespace(
+        _maybe_refresh_token=AsyncMock(),
+        _active_token=lambda: "different-token",
+        provider_config={},
+    )
+    await codex_source.ProviderCodex.fetch_usage(provider, token=token)
+    provider._maybe_refresh_token.assert_not_awaited()
 
 
 @pytest.mark.asyncio

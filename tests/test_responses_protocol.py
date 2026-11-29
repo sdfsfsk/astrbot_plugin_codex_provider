@@ -13,6 +13,7 @@ from astrbot.core.provider.sources.openai_responses_source import (
     ProviderOpenAIResponses,
 )
 from astrbot_plugin_codex_provider import codex_source
+from astrbot_plugin_codex_provider.usage_store import read_usage
 
 
 def _access_token(account_id: str = "account", exp: int | None = None) -> str:
@@ -132,6 +133,34 @@ async def test_response_done_rebuilds_terminal_output_and_closes_stream() -> Non
     assert responses[-1].completion_text == "ok"
     assert responses[-1].usage.input_cached == 1
     assert stream.closed is True
+
+
+@pytest.mark.asyncio
+async def test_usage_tracks_the_dispatched_account_and_actual_model(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("ASTRBOT_ROOT", str(tmp_path))
+    events = _terminal()
+    events[-1]["response"]["model"] = "gpt-6.2-sol"
+    provider, create = _provider(FakeStream(events))
+    token = provider._active_token()
+    account = codex_source.codex_usage_account(token)
+
+    async def dispatch(**kwargs):
+        assert kwargs["extra_headers"]["Authorization"] == f"Bearer {token}"
+        provider.client.api_key = _access_token("different-account")
+        return FakeStream(events)
+
+    create.side_effect = dispatch
+    for _ in range(2):
+        provider.client.api_key = token
+        async for _ in provider._query_stream(_payload(), None):
+            pass
+
+    assert read_usage(account) == [("gpt-6.2-sol", 5, 1, 2, 5)]
+    refreshed = _access_token(exp=int(time.time()) + 4000)
+    assert codex_source.codex_usage_account(refreshed) == account
+    assert read_usage(codex_source.codex_usage_account(provider._active_token())) == []
 
 
 @pytest.mark.asyncio

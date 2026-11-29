@@ -1,10 +1,11 @@
 """AstrBot command, tool-schema, policy, and citation integration tests."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.provider.register import llm_tools, provider_cls_map
 from astrbot_plugin_codex_provider import main as plugin_main
 
@@ -59,6 +60,58 @@ def _plugin(context, config=None):
     plugin._login_in_progress = False
     plugin._login_task = None
     return plugin
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["qq_official", "qq_official_webhook", "webchat"])
+async def test_usage_command_uses_the_active_provider_and_compact_layout(
+    monkeypatch, platform
+):
+    provider = plugin_main.ProviderCodex.__new__(plugin_main.ProviderCodex)
+    provider.provider_config = {"proxy": None}
+    provider.usage_token = AsyncMock(return_value="captured")
+    provider.fetch_usage = AsyncMock(
+        return_value={
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": {"used_percent": 52, "limit_window_seconds": 604800}
+            },
+            "rate_limit_reset_credits": {"available_count": 0},
+            "reset_credit_details": {"immediate_reset_purchase_eligible": False},
+        }
+    )
+    model_usage = AsyncMock(return_value=["gpt-6.2-sol · 100 Token · 缓存 40.0%"])
+    monkeypatch.setattr(plugin_main, "codex_usage_account", lambda _: "active-account")
+    monkeypatch.setattr(plugin_main, "format_model_usage", model_usage)
+    context = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=provider))
+    plugin = _plugin(context)
+    event = SimpleNamespace(
+        unified_msg_origin="current-session",
+        get_platform_name=lambda: platform,
+        send=AsyncMock(),
+        stop_event=Mock(),
+    )
+    event.plain_result = lambda text: AstrMessageEvent.plain_result(event, text)
+
+    result = [part async for part in plugin.codex_usage(event)]
+    provider.fetch_usage.assert_awaited_once_with(token="captured")
+    model_usage.assert_awaited_once_with("active-account", None)
+    context.get_using_provider_async.assert_awaited_once_with("current-session")
+    if platform.startswith("qq_official"):
+        event.send.assert_awaited_once()
+        event.stop_event.assert_called_once()
+        assert not result
+        message = event.send.await_args.args[0]
+        assert message.use_markdown_ is True
+        assert message.get_plain_text().startswith("## Codex 订阅用量 · plus\n- ")
+    else:
+        event.send.assert_not_awaited()
+        message = result[0]
+        assert message.use_t2i_ is False
+    report = message.get_plain_text()
+    assert "52%" not in report
+    assert "剩 48%" in report and "gpt-6.2-sol" in report
+    assert "重置卡" not in report and "付费" not in report and "<br" not in report
 
 
 def test_tool_schemas_require_primary_args_and_default_reference_mode() -> None:

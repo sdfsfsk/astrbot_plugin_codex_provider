@@ -16,6 +16,7 @@ import json
 import math
 import re
 import secrets
+import sqlite3
 import time
 from datetime import datetime, timezone
 from typing import Literal
@@ -46,7 +47,7 @@ from .codex_auth import (
     token_fingerprint,
     tokens_to_store,
 )
-from .codex_usage import format_reset_credits
+from .codex_usage import format_reset_credits, normalize_model_id
 from .gif_animation import (
     GIF_DEFAULT_FPS,
     GIF_DEFAULT_FRAMES,
@@ -56,6 +57,7 @@ from .gif_animation import (
     validate_native_gif,
 )
 from .image_models import normalize_image_model, resolve_image_model
+from .usage_store import record_usage
 
 CODEX_DEFAULT_API_BASE = "https://chatgpt.com/backend-api/codex"
 CODEX_DEFAULT_MODEL = "gpt-5.6-sol"
@@ -354,34 +356,40 @@ def codex_token_expiry(token: str) -> int | None:
     return exp if isinstance(exp, int | float) else None
 
 
-def format_codex_usage(usage: dict, token: str | None = None) -> str:
-    """Render the wham/usage response (and token state) as plain text.
+def codex_usage_account(token: str) -> str | None:
+    """Identify the user within a Codex account across token refreshes.
+
+    Args:
+        token: The access token used by a Codex request.
+
+    Returns:
+        The stable account identity, if present in the credential.
+    """
+    payload = decode_codex_token_payload(token) or {}
+    claims = payload.get(CODEX_JWT_CLAIM_PATH)
+    if not isinstance(claims, dict):
+        return None
+    account = claims.get("chatgpt_account_id")
+    if not isinstance(account, str) or not account:
+        return None
+    user = claims.get("chatgpt_user_id") or claims.get("user_id") or payload.get("sub")
+    return json.dumps([account, user if isinstance(user, str) else None])
+
+
+def format_codex_usage(usage: dict) -> list[str]:
+    """Render reported quota windows and available reset information.
 
     Args:
         usage: Parsed JSON from the ChatGPT subscription usage endpoint.
-        token: Optional access token, used to display its expiry state.
 
     Returns:
-        A human-readable multi-line summary.
+        Compact subscription details.
     """
-    lines = ["🐾 Codex 订阅用量"]
-
-    if token:
-        exp = codex_token_expiry(token)
-        if exp is not None:
-            expire_at = (
-                datetime.fromtimestamp(exp, tz=timezone.utc)
-                .astimezone()
-                .strftime("%Y-%m-%d %H:%M")
-            )
-            state = "已过期" if exp < time.time() else "有效"
-            lines.append(f"令牌状态: {state}（到期时间 {expire_at}）")
-
-    plan = usage.get("plan_type")
-    if isinstance(plan, str) and plan:
-        lines.append(f"订阅计划: {plan}")
+    lines = []
 
     def window_line(title: str, window: dict) -> str | None:
+        if not isinstance(window, dict):
+            return None
         used = window.get("used_percent")
         if (
             isinstance(used, bool)
@@ -397,17 +405,21 @@ def format_codex_usage(usage: dict, token: str | None = None) -> str:
             and math.isfinite(seconds)
             and seconds >= 86400
         ):
-            span = f"{seconds // 86400}天"
+            span = f"{int(seconds // 86400)} 天"
         elif (
             not isinstance(seconds, bool)
             and isinstance(seconds, int | float)
             and math.isfinite(seconds)
             and seconds > 0
         ):
-            span = f"{seconds // 3600}小时"
+            if seconds >= 3600:
+                span = f"{int(seconds // 3600)} 小时"
+            else:
+                span = f"{max(1, int(seconds // 60))} 分钟"
         else:
-            span = "未知周期"
-        text = f"{title}（{span}）: 已用 {used:.0f}% · 剩余 {100 - used:.0f}%"
+            span = ""
+        label = f"{title}（{span}）" if span else title
+        text = f"{label} · 剩 {100 - used:.0f}%"
         reset = window.get("reset_at")
         if (
             not isinstance(reset, bool)
@@ -415,12 +427,11 @@ def format_codex_usage(usage: dict, token: str | None = None) -> str:
             and math.isfinite(reset)
             and reset > 0
         ):
-            reset_at = (
-                datetime.fromtimestamp(reset, tz=timezone.utc)
-                .astimezone()
-                .strftime("%m-%d %H:%M")
-            )
-            text += f" · 重置于 {reset_at}"
+            try:
+                reset_at = datetime.fromtimestamp(reset, tz=timezone.utc).astimezone()
+                text += f" · {reset_at:%m-%d %H:%M} 重置"
+            except (OSError, OverflowError, ValueError):
+                pass
         return text
 
     def limit_lines(rate_limit: dict) -> list[str]:
@@ -442,18 +453,21 @@ def format_codex_usage(usage: dict, token: str | None = None) -> str:
         for item in additional:
             if not isinstance(item, dict):
                 continue
-            name = item.get("limit_name") or item.get("metered_feature") or "附加限额"
+            name = item.get("limit_name") or item.get("metered_feature")
+            name = re.sub(r"[^\w .-]", "", name[:60]) if isinstance(name, str) else ""
             sub = item.get("rate_limit")
             if isinstance(sub, dict):
                 for line in limit_lines(sub):
-                    lines.append(f"[{name}] {line}")
+                    lines.append(f"{name or '附加限额'} · {line}")
 
     credits = usage.get("credits")
     if isinstance(credits, dict) and credits.get("has_credits"):
         if credits.get("unlimited"):
             lines.append("额度: 无限制")
-        elif isinstance(credits.get("balance"), str):
-            lines.append(f"额度余额: {credits['balance']}")
+        elif isinstance(balance := credits.get("balance"), str) and re.fullmatch(
+            r"[0-9]{1,12}(?:\.[0-9]{1,8})?", balance
+        ):
+            lines.append(f"额度余额 {balance}")
 
     reset_summary = usage.get("rate_limit_reset_credits")
     reset_details = usage.get("reset_credit_details")
@@ -463,7 +477,7 @@ def format_codex_usage(usage: dict, token: str | None = None) -> str:
             reset_details if isinstance(reset_details, dict) else {},
         )
     )
-    return "\n".join(lines)
+    return lines
 
 
 CODEX_CONFIG_TMPL = {
@@ -842,6 +856,57 @@ class ProviderCodex(ProviderOpenAIResponses):
             payloads["prompt_cache_key"] = prompt_cache_key
         return payloads, context_query
 
+    async def _record_response_usage(
+        self,
+        account: str | None,
+        response_id: str | None,
+        response,
+        requested_model: object,
+    ) -> None:
+        """Record upstream usage before parsing the terminal response.
+
+        Args:
+            account: Identity captured when the upstream request was dispatched.
+            response_id: Identifier used to deduplicate terminal events.
+            response: Final response carrying usage, if the backend reported it.
+            requested_model: Model sent on the wire, used if omitted in the response.
+        """
+        if not account or not isinstance(response_id, str) or not response_id:
+            return
+        usage = self._field(response, "usage")
+        model = normalize_model_id(
+            self._field(response, "model")
+        ) or normalize_model_id(requested_model)
+        input_count = self._field(usage, "input_tokens")
+        output_count = self._field(usage, "output_tokens")
+        if (
+            model is None
+            or type(input_count) is not int
+            or type(output_count) is not int
+            or not 0 <= input_count < 2**31
+            or not 0 <= output_count < 2**31
+            or input_count + output_count == 0
+        ):
+            return
+        details = self._field(usage, "input_tokens_details")
+        cached_count = self._field(details, "cached_tokens")
+        if type(cached_count) is not int or not 0 <= cached_count <= input_count:
+            cached_count = None
+        try:
+            await asyncio.to_thread(
+                record_usage,
+                account,
+                response_id,
+                model,
+                input_count,
+                cached_count,
+                output_count,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning(
+                "[Codex] Usage ledger write failed (%s).", type(exc).__name__
+            )
+
     async def _query_stream(
         self,
         payloads: dict,
@@ -953,16 +1018,21 @@ class ProviderCodex(ProviderOpenAIResponses):
         await self._maybe_refresh_token()
 
         async def create_stream():
+            token = self._active_token()
+            headers = self._codex_request_headers(
+                prompt_cache_key, conversation_id=conversation_id
+            )
+            # The SDK client may switch keys while another stream is in progress.
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
             try:
-                return await self.client.responses.create(
+                stream = await self.client.responses.create(
                     **payloads,
                     stream=True,
                     extra_body=extra_body,
-                    extra_headers=self._codex_request_headers(
-                        prompt_cache_key,
-                        conversation_id=conversation_id,
-                    ),
+                    extra_headers=headers,
                 )
+                return stream, codex_usage_account(token)
             except Exception as e:
                 if _is_terminal_quota_error(e):
                     raise CodexUsageLimitError(
@@ -970,7 +1040,7 @@ class ProviderCodex(ProviderOpenAIResponses):
                     ) from e
                 raise
 
-        stream = await retry_provider_request(
+        stream, usage_account = await retry_provider_request(
             "OpenAI Codex",
             create_stream,
             max_attempts=request_max_retries,
@@ -1051,6 +1121,12 @@ class ProviderCodex(ProviderOpenAIResponses):
                         raise EmptyModelOutputError(
                             f"Codex stream terminal event has no response: {event_type}"
                         )
+                    await self._record_response_usage(
+                        usage_account,
+                        response_id,
+                        event_response,
+                        payloads.get("model"),
+                    )
                     status = self._field(event_response, "status")
                     if event_type == "response.incomplete" or status == "incomplete":
                         details = self._field(event_response, "incomplete_details")
@@ -1173,11 +1249,19 @@ class ProviderCodex(ProviderOpenAIResponses):
             raise EmptyModelOutputError("Codex backend returned no complete response.")
         return final_response
 
-    async def fetch_usage(self) -> dict:
+    async def usage_token(self) -> str:
+        """Capture the credential for an account usage report after refresh."""
+        await self._maybe_refresh_token()
+        return self._active_token()
+
+    async def fetch_usage(self, *, token: str | None = None) -> dict:
         """Query the ChatGPT subscription usage endpoint (``wham/usage``).
 
         Uses the provider's token and proxy configuration so the request
         behaves exactly like normal model traffic.
+
+        Args:
+            token: A credential captured for the same account as the local usage report.
 
         Returns:
             Parsed subscription usage and reset-card details when available.
@@ -1187,8 +1271,9 @@ class ProviderCodex(ProviderOpenAIResponses):
             PermissionError: If the token is rejected (expired/invalid).
             httpx.HTTPStatusError: For other non-2xx responses.
         """
-        await self._maybe_refresh_token()
-        token = self._active_token()
+        if token is None:
+            await self._maybe_refresh_token()
+            token = self._active_token()
         if not token:
             raise ValueError("未配置 Codex 访问令牌，请先在提供商 Key 栏粘贴令牌。")
         account_id = extract_codex_account_id(token)
