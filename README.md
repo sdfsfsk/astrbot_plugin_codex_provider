@@ -11,7 +11,7 @@
 - **安全 OAuth 登录**：管理员私聊执行 `/codex_login`，凭据写入 AstrBot 插件数据目录并自动续期；也兼容手动 Access Token
 - **代理支持**：默认 `http://127.0.0.1:10808`（v2rayN 混合端口），可改为 Clash（`7890`）等任意 HTTP/SOCKS 代理，留空则直连；模型请求与订阅查询均走代理
 - **实时模型发现**。WebUI 每次点击「获取模型列表」时，插件会读取官方 Codex CLI 最新稳定版本，再用当前登录账号请求 Codex 的模型目录。也可以在插件配置里固定客户端版本。
-- **订阅查询**：`/codex_usage` 命令查询订阅额度（5 小时窗口 / 周窗口 / 附加限额 / 令牌有效期）
+- **订阅查询**。管理员用 `/codex_usage` 查看订阅额度、重置卡和付费立即重置资格，以及 AstrBot 的模型 Token、美元估算与缓存命中率。
 - **图片生成、编辑与 GIF**：`/codex_image` 指令 + LLM 工具 `codex_generate_image`，自动发现最新图片模型（含 GPT Image 2.6），也可固定模型；附加或引用图片时走编辑端点，支持最多 5 张参考图。GIF 优先使用原生输出，未开放时可通过分镜合成
 - **联网搜索**：LLM 工具 `codex_web_search` 调用 Codex 自带搜索（`alpha/search`），支持实时/索引/缓存三种模式；插件配置可一键强制禁用 AstrBot 自带联网
 - **推理深度可调**：插件配置下拉框或 `/codex_reasoning` 指令，五档可选
@@ -117,7 +117,7 @@
 |------|------|
 | `/codex_login` | 管理员私聊设备码登录，凭据进入受保护存储并自动续期 |
 | `/codex_logout` | 管理员删除 OAuth 凭据及其旧配置副本，保留其他手工 Key |
-| `/codex_usage` | 管理员查询订阅额度（主要窗口 / 次要窗口 / 附加限额 / 令牌有效期） |
+| `/codex_usage` | 管理员查询订阅额度、重置卡、付费重置资格和本机模型用量 |
 | `/codex_reasoning [级别]` | 管理员查看或设置推理深度（minimal/low/medium/high/xhigh） |
 | `/codex_fast [on/off]` | 管理员查看或开关 1.5 倍速模式 |
 | `/codex_image_model [auto / 模型ID / list / refresh]` | 管理员查看、选择或刷新图片模型；设置自动保存，与插件配置共用 |
@@ -224,7 +224,18 @@ Codex 订阅用量
 订阅计划: plus
 主要窗口（5小时）: 已用 12% · 剩余 88% · 重置于 06-15 18:30
 次要窗口（7天）: 已用 34% · 剩余 66% · 重置于 06-18 09:00
+重置卡库存：1 张
+当前可用重置卡：0 张
+重置卡最近到期：2026-12-26 13:49
+付费立即重置：不可用
+
+本机 Codex 对话用量（AstrBot 累计）
+美元为 OpenAI 当前 API 标准短上下文等效费用（估算）
+gpt-6.2-sol · 12,000 Token · 约 $0.0282
+输入 11,000 · 输出 1,000 · 缓存命中 18.2%（2,000 Token）
 ```
+
+重置卡与购买资格使用官方账号的实时返回值。模型用量取自 AstrBot 已保存的 Codex 对话记录，包含已有历史。缓存命中率等于缓存输入 Token 除以总输入 Token。美元估算每次从 OpenAI 官方价目表读取当前标准短上下文的三档价格（普通输入、缓存输入和输出），对应的是 API 等效成本。订阅扣费以 ChatGPT 账单为准。模型缺少公开报价或价目表不可用时，Token 和命中率仍可查看，美元显示「暂无报价」。[OpenAI API 价格](https://developers.openai.com/api/docs/pricing)
 
 ## 实现原理
 
@@ -236,7 +247,7 @@ Codex 订阅用量
   - Codex 后端的终止事件可能是 `response.completed` 或 `response.done`，插件从 `response.output_item.done` 收集完整输出项并重建最终响应；
 - 推理深度 / 倍速模式为插件级配置，每次请求时注入 `reasoning.effort` 与 `service_tier`；
 - 模型发现走 `GET {api_base}/models`。查询参数 `client_version` 和 User-Agent 使用同一个版本号。自动模式下若 npm 暂不可用，插件会沿用上次获取的版本或初始兼容版本，继续请求 Codex 在线目录。列表按服务端顺序显示可选模型。
-- 订阅查询走 `GET https://chatgpt.com/backend-api/wham/usage`，与模型请求共用令牌和代理；
+- 订阅查询走 `GET /backend-api/wham/usage` 和 `GET /backend-api/wham/rate-limit-reset-credits`，通过配置的代理和同一账号令牌读取。[OpenCodex 重置卡查询](https://github.com/lidge-jun/opencodex/blob/dev/src/codex/auth-api/reset-credit-service.ts)
 - 图片生成走 `{api_base}/images/generations`（纯生成）与 `{api_base}/images/edits`（带参考图），模型由插件配置 `image_model` 决定；`auto` 从公开官方模型目录解析图片模型，手动模型直接透传；
 - 联网搜索走 `{api_base}/alpha/search`，即 Codex 客户端内置的独立搜索协议。
 

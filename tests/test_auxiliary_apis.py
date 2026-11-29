@@ -70,24 +70,43 @@ def model_transport(monkeypatch):
 @pytest.mark.asyncio
 async def test_usage_refreshes_before_request(monkeypatch) -> None:
     token = _access_token()
-    captured = {}
+    async_client = httpx.AsyncClient
+    requests = []
 
-    class FakeAsyncClient:
-        def __init__(self, **kwargs):
-            captured["client"] = kwargs
+    def handler(request):
+        requests.append(request)
+        if request.url.path == "/backend-api/wham/usage":
+            return httpx.Response(
+                200,
+                json={
+                    "plan_type": "pro",
+                    "rate_limit_reset_credits": {
+                        "available_count": 2,
+                        "applicable_available_count": 1,
+                    },
+                },
+            )
+        assert request.url.path == "/backend-api/wham/rate-limit-reset-credits"
+        return httpx.Response(
+            200,
+            json={
+                "immediate_reset_purchase_eligible": False,
+                "credits": [
+                    {
+                        "id": "sensitive-card-id",
+                        "status": "available",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    },
+                    {"status": "redeemed", "expires_at": "2098-01-01T00:00:00Z"},
+                ],
+            },
+        )
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, traceback):
-            return False
-
-        async def get(self, url, *, headers):
-            captured["url"] = url
-            captured["headers"] = headers
-            return FakeResponse({"plan_type": "pro"})
-
-    monkeypatch.setattr(codex_source.httpx, "AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(
+        codex_source.httpx,
+        "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
     provider = SimpleNamespace(
         _maybe_refresh_token=AsyncMock(),
         _active_token=lambda: token,
@@ -100,8 +119,53 @@ async def test_usage_refreshes_before_request(monkeypatch) -> None:
     usage = await codex_source.ProviderCodex.fetch_usage(provider)
 
     provider._maybe_refresh_token.assert_awaited_once()
-    assert usage == {"plan_type": "pro"}
-    assert captured["url"] == "https://chatgpt.com/backend-api/wham/usage"
+    assert [request.method for request in requests] == ["GET", "GET"]
+    for request in requests:
+        assert request.url.host == "chatgpt.com"
+        assert request.headers["authorization"] == f"Bearer {token}"
+        assert request.headers["chatgpt-account-id"] == "account"
+    report = codex_source.format_codex_usage(usage)
+    assert "重置卡库存：2 张" in report
+    assert "当前可用重置卡：1 张" in report
+    assert "付费立即重置：不可用" in report
+    assert "重置卡最近到期：" in report and "2098" not in report
+    assert "sensitive-card-id" not in str(usage)
+
+
+@pytest.mark.asyncio
+async def test_reset_details_failure_keeps_live_usage(monkeypatch) -> None:
+    async_client = httpx.AsyncClient
+
+    def handler(request):
+        if request.url.path == "/backend-api/wham/usage":
+            return httpx.Response(
+                200,
+                json={
+                    "plan_type": "plus",
+                    "rate_limit_reset_credits": {
+                        "available_count": 1,
+                        "applicable_available_count": 0,
+                    },
+                },
+            )
+        return httpx.Response(403)
+
+    monkeypatch.setattr(
+        codex_source.httpx,
+        "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    provider = SimpleNamespace(
+        _maybe_refresh_token=AsyncMock(),
+        _active_token=_access_token,
+        provider_config={},
+    )
+    usage = await codex_source.ProviderCodex.fetch_usage(provider)
+    report = codex_source.format_codex_usage(usage)
+    assert "订阅计划: plus" in report
+    assert "重置卡库存：1 张" in report
+    assert "当前可用重置卡：0 张" in report
+    assert "付费立即重置：暂无法查询" in report
 
 
 @pytest.mark.asyncio

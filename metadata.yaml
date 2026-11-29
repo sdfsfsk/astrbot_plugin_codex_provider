@@ -2,7 +2,7 @@ name: astrbot_plugin_codex_provider
 display_name: OpenAI Codex 订阅接入
 short_desc: 用 ChatGPT 订阅的 Codex 令牌驱动 AstrBot 对话
 desc: OpenAI Codex（ChatGPT 订阅）模型服务提供商，支持 OAuth 登录、代理、订阅额度查询和在线模型发现
-version: v1.8.0
+version: v1.9.0
 author: Matsuko
 repo: "https://github.com/sdfsfsk/astrbot_plugin_codex_provider"
 astrbot_version: ">=4.27.4"

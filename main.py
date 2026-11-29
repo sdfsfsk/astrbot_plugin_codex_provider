@@ -48,6 +48,7 @@ from .codex_source import (
     get_codex_settings,
     update_codex_settings,
 )
+from .codex_usage import format_model_usage
 from .gif_animation import (
     GIF_DEFAULT_FPS,
     GIF_DEFAULT_FRAMES,
@@ -67,7 +68,7 @@ from .image_models import (
     "astrbot_plugin_codex_provider",
     "Matsuko",
     "OpenAI Codex（ChatGPT 订阅）模型服务提供商：令牌登录、代理支持、订阅额度查询",
-    "1.8.0",
+    "1.9.0",
     "https://github.com/sdfsfsk/astrbot_plugin_codex_provider",
 )
 class CodexProviderPlugin(Star):
@@ -444,7 +445,7 @@ class CodexProviderPlugin(Star):
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("codex_usage")
     async def codex_usage(self, event: AstrMessageEvent):
-        """查询 Codex 订阅额度（走提供商配置的代理）"""
+        """查询 Codex 订阅额度、重置卡和本机对话用量"""
         provider = self._get_codex_provider()
         if provider is None:
             yield event.plain_result(
@@ -455,10 +456,30 @@ class CodexProviderPlugin(Star):
             return
         try:
             usage = await provider.fetch_usage()
-        except (ValueError, PermissionError, RuntimeError, httpx.HTTPError) as e:
-            yield event.plain_result(f"查询 Codex 订阅用量失败：{e}")
-            return
-        yield event.plain_result(format_codex_usage(usage, provider.get_current_key()))
+            subscription = format_codex_usage(usage, provider.get_current_key())
+        except httpx.HTTPStatusError as e:
+            subscription = f"查询 Codex 订阅用量失败（HTTP {e.response.status_code}）"
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
+            subscription = (
+                f"查询 Codex 订阅用量失败（{type(e).__name__}），请检查代理。"
+            )
+        except (ValueError, PermissionError, RuntimeError) as e:
+            subscription = f"查询 Codex 订阅用量失败：{e}"
+
+        manager = self.context.provider_manager
+        provider_ids = [
+            config["id"]
+            for config in manager.providers_config
+            if config.get("id")
+            and manager.get_merged_provider_config(config).get("type")
+            == "codex_chat_completion"
+        ]
+        model_usage = await format_model_usage(
+            self.context.get_db(),
+            provider_ids,
+            provider.provider_config.get("proxy") or None,
+        )
+        yield event.plain_result(f"{subscription}\n\n{model_usage}")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("codex_reasoning")

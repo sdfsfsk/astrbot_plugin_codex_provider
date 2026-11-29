@@ -46,6 +46,7 @@ from .codex_auth import (
     token_fingerprint,
     tokens_to_store,
 )
+from .codex_usage import format_reset_credits
 from .gif_animation import (
     GIF_DEFAULT_FPS,
     GIF_DEFAULT_FRAMES,
@@ -454,6 +455,14 @@ def format_codex_usage(usage: dict, token: str | None = None) -> str:
         elif isinstance(credits.get("balance"), str):
             lines.append(f"额度余额: {credits['balance']}")
 
+    reset_summary = usage.get("rate_limit_reset_credits")
+    reset_details = usage.get("reset_credit_details")
+    lines.extend(
+        format_reset_credits(
+            reset_summary if isinstance(reset_summary, dict) else {},
+            reset_details if isinstance(reset_details, dict) else {},
+        )
+    )
     return "\n".join(lines)
 
 
@@ -1171,7 +1180,7 @@ class ProviderCodex(ProviderOpenAIResponses):
         behaves exactly like normal model traffic.
 
         Returns:
-            The parsed usage JSON.
+            Parsed subscription usage and reset-card details when available.
 
         Raises:
             ValueError: If no token is configured or it carries no account id.
@@ -1192,27 +1201,57 @@ class ProviderCodex(ProviderOpenAIResponses):
         backend_base = api_base.removesuffix("/codex")
         proxy = self.provider_config.get("proxy") or None
 
-        async with httpx.AsyncClient(proxy=proxy, timeout=30) as client:
-            resp = await client.get(
-                f"{backend_base}/wham/usage",
-                headers={
-                    "authorization": f"Bearer {token}",
-                    "chatgpt-account-id": account_id,
-                    "originator": "codex_cli_rs",
-                    "accept": "application/json",
-                },
-            )
-        if resp.status_code in (401, 403):
-            raise PermissionError(
-                f"令牌无效或已过期（HTTP {resp.status_code}），请重新获取（建议挂代理）。"
-            )
-        resp.raise_for_status()
-        try:
-            payload = resp.json()
-        except ValueError as e:
-            raise RuntimeError("Codex 用量接口返回了无效 JSON。") from e
-        if not isinstance(payload, dict):
-            raise RuntimeError("Codex 用量接口响应格式异常。")
+        headers = {
+            "authorization": f"Bearer {token}",
+            "chatgpt-account-id": account_id,
+            "originator": "codex_cli_rs",
+            "accept": "application/json",
+        }
+        async with httpx.AsyncClient(
+            proxy=proxy, timeout=30, follow_redirects=False
+        ) as client:
+            resp = await client.get(f"{backend_base}/wham/usage", headers=headers)
+            if resp.status_code in (401, 403):
+                raise PermissionError(
+                    f"令牌无效或已过期（HTTP {resp.status_code}），请重新获取（建议挂代理）。"
+                )
+            resp.raise_for_status()
+            try:
+                payload = resp.json()
+            except ValueError as e:
+                raise RuntimeError("Codex 用量接口返回了无效 JSON。") from e
+            if not isinstance(payload, dict):
+                raise RuntimeError("Codex 用量接口响应格式异常。")
+
+            try:
+                resp = await client.get(
+                    f"{backend_base}/wham/rate-limit-reset-credits",
+                    headers=headers,
+                    timeout=8,
+                )
+                resp.raise_for_status()
+                details = resp.json()
+                if isinstance(details, dict):
+                    payload["reset_credit_details"] = {
+                        "available_count": details.get("available_count"),
+                        "immediate_reset_purchase_eligible": details.get(
+                            "immediate_reset_purchase_eligible"
+                        ),
+                    }
+                    cards = details.get("credits")
+                    if isinstance(cards, list):
+                        payload["reset_credit_details"]["credits"] = [
+                            {
+                                "status": card.get("status"),
+                                "expires_at": card.get("expires_at"),
+                            }
+                            for card in cards
+                            if isinstance(card, dict)
+                        ]
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning(
+                    "[Codex] Reset credit lookup failed (%s).", type(exc).__name__
+                )
         return payload
 
     async def generate_image(
