@@ -8,7 +8,7 @@ from decimal import Decimal
 
 import httpx
 
-from astrbot import logger
+from astrbot.api import logger
 
 from .usage_store import read_usage
 

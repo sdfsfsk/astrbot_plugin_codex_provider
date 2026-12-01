@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from astrbot import logger
+from astrbot.api import logger
 from astrbot.core.exceptions import EmptyModelOutputError
 from astrbot.core.message.components import Plain
 from astrbot.core.message.message_event_result import MessageChain

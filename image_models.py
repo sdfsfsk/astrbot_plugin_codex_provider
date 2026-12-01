@@ -6,7 +6,7 @@ import time
 
 import httpx
 
-from astrbot import logger
+from astrbot.api import logger
 
 IMAGE_MODEL_CATALOG_URL = "https://developers.openai.com/api/docs/models"
 IMAGE_MODEL_CACHE_SECONDS = 6 * 60 * 60
