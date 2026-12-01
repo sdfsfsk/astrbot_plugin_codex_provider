@@ -144,18 +144,21 @@ async def _fetch_prices(
     return prices
 
 
-async def format_model_usage(account: str, proxy: str | None) -> list[str]:
+async def format_model_usage(
+    account: str, proxy: str | None, *, since: int
+) -> list[str]:
     """Format the recorded models for one Codex account.
 
     Args:
         account: The signed-in account whose usage is being queried.
         proxy: Optional proxy for the public pricing request.
+        since: Inclusive start of the selected usage window.
 
     Returns:
         One compact line per used model, or an empty list for a new account.
     """
     try:
-        rows = await asyncio.to_thread(read_usage, account)
+        rows = await asyncio.to_thread(read_usage, account, since=since)
     except (OSError, sqlite3.Error) as exc:
         logger.warning("[Codex] Usage ledger read failed (%s).", type(exc).__name__)
         return ["用量记录暂无法读取"]

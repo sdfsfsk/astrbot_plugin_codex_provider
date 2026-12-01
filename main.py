@@ -8,6 +8,7 @@ page like any built-in provider type.
 import asyncio
 import re
 import secrets
+import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,13 +65,16 @@ from .image_models import (
     normalize_image_model,
     resolve_image_model,
 )
+from .usage_store import prune_usage, usage_cutoff
+
+USAGE_PERIOD_LABELS = {"today": "今天", "7d": "近 7 天", "30d": "近 30 天"}
 
 
 @register(
     "astrbot_plugin_codex_provider",
     "Matsuko",
     "OpenAI Codex（ChatGPT 订阅）模型服务提供商：令牌登录、代理支持、订阅额度查询",
-    "1.10.1",
+    "1.11.0",
     "https://github.com/sdfsfsk/astrbot_plugin_codex_provider",
 )
 class CodexProviderPlugin(Star):
@@ -81,10 +85,18 @@ class CodexProviderPlugin(Star):
         self.config = config
         self._login_in_progress = False
         self._login_task: asyncio.Task | None = None
+        self._usage_cleanup_task: asyncio.Task | None = None
+        self._usage_cleanup_stop = asyncio.Event()
+        period = config.get("usage_period", "30d")
+        self._usage_period = (
+            period
+            if isinstance(period, str) and period in USAGE_PERIOD_LABELS
+            else "30d"
+        )
         update_codex_settings(config)
 
     async def initialize(self):
-        """Re-instantiate Codex providers left over from a hot reload.
+        """Reload Codex providers and start periodic usage cleanup.
 
         AstrBot re-executes plugin modules on hot reload but keeps running
         provider instances on the previously registered adapter class, so
@@ -147,6 +159,22 @@ class CodexProviderPlugin(Star):
                     await provider_manager.reload(entry)
         self._harden_tool_schemas()
         await self._apply_web_search_policy()
+        self._usage_cleanup_task = asyncio.create_task(self._cleanup_usage())
+
+    async def _cleanup_usage(self) -> None:
+        """Prune the ledger at load and every hour while the plugin is enabled."""
+        while not self._usage_cleanup_stop.is_set():
+            cutoff = usage_cutoff(
+                self._usage_period, self.context.get_config().get("timezone")
+            )
+            try:
+                await asyncio.to_thread(prune_usage, cutoff)
+            except (OSError, sqlite3.Error) as exc:
+                logger.warning("[Codex] Usage cleanup failed (%s).", type(exc).__name__)
+            try:
+                await asyncio.wait_for(self._usage_cleanup_stop.wait(), timeout=3600)
+            except asyncio.TimeoutError:
+                continue
 
     def _harden_tool_schemas(self) -> None:
         """Apply required/default constraints missing from AstrBot's decorator."""
@@ -233,7 +261,10 @@ class CodexProviderPlugin(Star):
             logger.info("[Codex] 已按插件配置禁用 AstrBot 自带联网搜索")
 
     async def terminate(self) -> None:
-        """Cancel login polling and restore global search policy on unload."""
+        """Stop background tasks and restore global search policy on unload."""
+        self._usage_cleanup_stop.set()
+        if self._usage_cleanup_task is not None:
+            await self._usage_cleanup_task
         login_task = self._login_task
         if login_task and not login_task.done():
             login_task.cancel()
@@ -484,23 +515,30 @@ class CodexProviderPlugin(Star):
             subscription = ["Codex 登录或代理配置无效"]
         except (OSError, RuntimeError):
             subscription = ["额度查询失败"]
-        model_usage = (
-            await format_model_usage(
-                account, provider.provider_config.get("proxy") or None
+        model_usage = []
+        if account:
+            cutoff = usage_cutoff(
+                self._usage_period, self.context.get_config().get("timezone")
             )
-            if account
-            else []
-        )
+            model_usage = await format_model_usage(
+                account, provider.provider_config.get("proxy") or None, since=cutoff
+            )
 
         title = f"Codex 订阅用量 · {plan}" if plan else "Codex 订阅用量"
+        model_title = f"模型用量 · {USAGE_PERIOD_LABELS[self._usage_period]}"
         plain = "\n".join([title, *subscription])
         if model_usage:
-            plain += "\n\n模型用量\n" + "\n".join(model_usage)
+            plain += f"\n\n{model_title}\n" + "\n".join(model_usage)
         if event.get_platform_name() in {"qq_official", "qq_official_webhook"}:
             blocks = [f"## {title}", *(f"- {line}" for line in subscription)]
             if model_usage:
                 blocks.extend(
-                    ["", "**模型用量**", "", *(f"- {line}" for line in model_usage)]
+                    [
+                        "",
+                        f"**{model_title}**",
+                        "",
+                        *(f"- {line}" for line in model_usage),
+                    ]
                 )
             # Keep authored Markdown intact when other plugins decorate LLM replies.
             content = Plain("", convert=False)

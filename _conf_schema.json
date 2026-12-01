@@ -1,4 +1,12 @@
 {
+  "usage_period": {
+    "description": "模型用量统计与保留范围",
+    "type": "string",
+    "hint": "今天按 AstrBot 时区从零点算起，近 7 天和近 30 天按滚动时间计算。插件会自动删除超出范围的用量记录。",
+    "options": ["today", "7d", "30d"],
+    "labels": ["今天", "近 7 天", "近 30 天"],
+    "default": "30d"
+  },
   "client_version": {
     "description": "Codex 客户端版本",
     "type": "string",

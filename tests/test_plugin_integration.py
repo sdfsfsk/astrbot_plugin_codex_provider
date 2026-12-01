@@ -1,5 +1,6 @@
 """AstrBot command, tool-schema, policy, and citation integration tests."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -59,6 +60,9 @@ def _plugin(context, config=None):
     plugin.config = config or FakeConfig()
     plugin._login_in_progress = False
     plugin._login_task = None
+    plugin._usage_cleanup_task = None
+    plugin._usage_cleanup_stop = asyncio.Event()
+    plugin._usage_period = plugin.config.get("usage_period", "30d")
     return plugin
 
 
@@ -83,8 +87,13 @@ async def test_usage_command_uses_the_active_provider_and_compact_layout(
     model_usage = AsyncMock(return_value=["gpt-6.2-sol · 100 Token · 缓存 40.0%"])
     monkeypatch.setattr(plugin_main, "codex_usage_account", lambda _: "active-account")
     monkeypatch.setattr(plugin_main, "format_model_usage", model_usage)
-    context = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=provider))
-    plugin = _plugin(context)
+    context = SimpleNamespace(
+        get_using_provider_async=AsyncMock(return_value=provider),
+        get_config=lambda: {"timezone": "Asia/Hong_Kong"},
+    )
+    cutoff = Mock(return_value=123456)
+    monkeypatch.setattr(plugin_main, "usage_cutoff", cutoff)
+    plugin = _plugin(context, FakeConfig(usage_period="7d"))
     event = SimpleNamespace(
         unified_msg_origin="current-session",
         get_platform_name=lambda: platform,
@@ -95,7 +104,8 @@ async def test_usage_command_uses_the_active_provider_and_compact_layout(
 
     result = [part async for part in plugin.codex_usage(event)]
     provider.fetch_usage.assert_awaited_once_with(token="captured")
-    model_usage.assert_awaited_once_with("active-account", None)
+    model_usage.assert_awaited_once_with("active-account", None, since=123456)
+    cutoff.assert_called_once_with("7d", "Asia/Hong_Kong")
     context.get_using_provider_async.assert_awaited_once_with("current-session")
     if platform.startswith("qq_official"):
         event.send.assert_awaited_once()
@@ -109,9 +119,40 @@ async def test_usage_command_uses_the_active_provider_and_compact_layout(
         message = result[0]
         assert message.use_t2i_ is False
     report = message.get_plain_text()
+    assert "模型用量 · 近 7 天" in report
     assert "52%" not in report
     assert "剩 48%" in report and "gpt-6.2-sol" in report
     assert "重置卡" not in report and "付费" not in report and "<br" not in report
+
+
+@pytest.mark.asyncio
+async def test_usage_cleanup_runs_and_stops_on_unload(monkeypatch) -> None:
+    plugin = _plugin(FakeContext(), FakeConfig(usage_period="today"))
+    monkeypatch.setattr(plugin_main, "usage_cutoff", Mock(return_value=123456))
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+
+    def signal_cleanup(_):
+        loop.call_soon_threadsafe(started.set)
+        return 1
+
+    prune = Mock(side_effect=signal_cleanup)
+    monkeypatch.setattr(plugin_main, "prune_usage", prune)
+    monkeypatch.setattr(plugin_main, "load_auth_store", lambda: {})
+    monkeypatch.setattr(plugin, "_harden_tool_schemas", Mock())
+    monkeypatch.setattr(plugin, "_apply_web_search_policy", AsyncMock())
+    monkeypatch.setattr(plugin, "_restore_web_search_policy", AsyncMock())
+    try:
+        await plugin.initialize()
+        await asyncio.wait_for(started.wait(), timeout=3)
+        await asyncio.wait_for(plugin.terminate(), timeout=3)
+        assert plugin._usage_cleanup_task.done()
+        prune.assert_called_once_with(123456)
+    finally:
+        plugin._usage_cleanup_stop.set()
+        if plugin._usage_cleanup_task:
+            await plugin._usage_cleanup_task
+        plugin_main._register_codex_provider()
 
 
 def test_tool_schemas_require_primary_args_and_default_reference_mode() -> None:

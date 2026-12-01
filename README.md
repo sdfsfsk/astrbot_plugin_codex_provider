@@ -81,6 +81,7 @@
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
+| `usage_period` | `30d` | 模型用量的统计与保留范围。`today` 为 AstrBot 时区的今天，`7d` 和 `30d` 为滚动近 7 天和近 30 天 |
 | `client_version` | `auto` | Codex 客户端版本。自动模式在获取模型列表时查询官方 npm 包的最新稳定版。填写 `0.170.0` 等 `x.y.z` 版本号可手动固定，填回 `auto` 恢复自动模式 |
 | `reasoning_effort` | `medium` | Codex 推理深度（下拉框选择），也可用 `/codex_reasoning` 指令调整 |
 | `fast_mode` | 关 | 1.5 倍速模式（priority 服务层级），也可用 `/codex_fast` 指令开关 |
@@ -224,12 +225,14 @@ OpenAI 的 [Images 2.6 发布说明](https://openai.com/index/introducing-images
 - 次要窗口（7 天） · 剩 66% · 06-18 09:00 重置
 - 重置卡 1 张 · 可用 0 张 · 最早 12-26 13:49 到期
 
-**模型用量**
+**模型用量 · 近 30 天**
 
 - gpt-6.2-sol · 12,000 Token · 入 11,000 / 出 1,000 · 缓存命中 18.2% · 约 $0.0282
 ```
 
-QQ 官方机器人使用原生 Markdown。额度和重置信息来自当前账号的接口返回。模型用量从安装此版本后开始，依据经本插件收到的 Codex 对话响应记录，按账号归入插件数据目录的 `codex_usage.sqlite3`，重启后继续累计。缓存命中率使用上游实际提供的缓存计数。美元按查询时的 OpenAI 标准短上下文 API 报价估算。没有报价、缺少计数和没有用过的模型会省略。[QQ Markdown 文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/type/markdown.html) [OpenAI API 价格](https://developers.openai.com/api/docs/pricing)
+QQ 官方机器人使用原生 Markdown。额度和重置信息来自当前账号的接口返回。模型用量依据本插件收到的 Codex 对话响应，按账号保存到插件数据目录的 `codex_usage.sqlite3`。插件启动、配置保存重载时及运行期间每小时，都会按所选范围删除超期的用量记录。缩短范围会清理旧记录，之后调长也无法恢复。升级前没有时间戳的记录会按升级时间开始计算保留期限，日期报表从新记录开始统计。
+
+缓存命中率使用上游实际提供的缓存计数。美元按查询时的 OpenAI 标准短上下文 API 报价估算。没有报价、缺少计数和没有用过的模型会省略。[QQ Markdown 文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/type/markdown.html) [OpenAI API 价格](https://developers.openai.com/api/docs/pricing)
 
 ## 实现原理
 
